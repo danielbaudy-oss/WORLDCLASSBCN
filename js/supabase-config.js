@@ -291,3 +291,41 @@ function jornadaSegmentsByProfile(rows) {
   });
   return map;
 }
+
+// ========================================
+// PER-YEAR SETTINGS (profile_year_settings)
+// ========================================
+// profiles holds the LIVE year's settings. When a year is closed, each person's settings of that
+// year are saved as one profile_year_settings row. Reading rule, the same in the admin panel, the
+// employee page, the DB trigger and Atlas: a year that has a saved row for the person uses the
+// row; a year without one uses the live profile.
+
+// The per-year columns (same names in profiles and profile_year_settings).
+var YEAR_SETTING_FIELDS = ['role', 'status', 'expected_yearly_hours', 'hours_adjustment', 'annual_days', 'personal_days',
+  'school_days', 'med_appt_hours', 'unpaid_days', 'prep_time_yearly', 'contract_start', 'contract_end'];
+
+// profile + that year's saved row -> the profile as it counts in that year.
+// No row: the profile itself. With a row: a shallow copy with every per-year field of the row on
+// top (null contract dates included: "no date" in that year must not fall back to the live date).
+function applyYearSettings(profile, row) {
+  if (!row) return profile;
+  var out = {};
+  var k;
+  for (k in profile) { if (Object.prototype.hasOwnProperty.call(profile, k)) out[k] = profile[k]; }
+  YEAR_SETTING_FIELDS.forEach(function(f) {
+    if (Object.prototype.hasOwnProperty.call(row, f)) out[f] = row[f];
+  });
+  return out;
+}
+
+// Jornada periods that count in a year: every row dated up to 31 December of that year
+// (segments: one person's rows sorted by valid_from). Rows dated in a later year are left out.
+function jornadaSegmentsForYear(segments, year) {
+  var yearEnd = year + '-12-31';
+  return (segments || []).filter(function(s) { return s.valid_from <= yearEnd; });
+}
+
+// 'YYYY-MM-DD' -> YYYY as a number.
+function yearOfDate(ds) {
+  return parseInt(String(ds).substring(0, 4), 10);
+}

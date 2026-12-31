@@ -42,6 +42,47 @@ window.onAtlasDataChanged = function() {
 };
 
 // ========================================
+// PER-YEAR SETTINGS
+// ========================================
+// currentProfile is the LIVE profile (id, name, role, access). The settings a yearly figure
+// depends on (leave days, prep hours, contract dates, rate, adjustment) belong to a year: a closed
+// year has them saved in profile_year_settings, the live year reads them from the profile.
+// Every yearly calculation uses profileForYear(year) instead of currentProfile.
+
+var yearSettingsRows = null;     // this user's saved rows: { year: profile_year_settings row }
+var yearSettingsFor = null;      // profile id those rows belong to
+var yearSettingsPromise = null;  // in-flight load
+
+// Loads the user's own saved rows once per profile (RLS: own rows only). A failed query is logged
+// and counts as "no rows" for this call; the next call tries again.
+async function ensureYearSettings() {
+  if (!currentProfile) return;
+  var pid = currentProfile.id;
+  if (yearSettingsRows && yearSettingsFor === pid) return;
+  if (!yearSettingsPromise) {
+    yearSettingsPromise = db.from('profile_year_settings').select('*').eq('profile_id', pid).then(function(res) {
+      yearSettingsPromise = null;
+      if (res.error) { console.error('Error loading year settings:', res.error); return; }
+      var map = {};
+      (res.data || []).forEach(function(r) { map[r.year] = r; });
+      yearSettingsRows = map;
+      yearSettingsFor = pid;
+    }, function(err) {
+      yearSettingsPromise = null;
+      console.error('Error loading year settings:', err);
+    });
+  }
+  return yearSettingsPromise;
+}
+
+// The live profile with that year's saved settings on top (the live profile itself when the year
+// has no saved row, or when only currentProfile is set).
+function profileForYear(year) {
+  var row = (yearSettingsRows && currentProfile && yearSettingsFor === currentProfile.id) ? yearSettingsRows[year] : null;
+  return applyYearSettings(currentProfile, row);
+}
+
+// ========================================
 // DATE HELPERS
 // ========================================
 
@@ -411,15 +452,19 @@ async function deletePunch(id) {
 // ========================================
 
 async function loadPrepTimeStatus(dateStr) {
-  var isTeacher = currentProfile.role === 'teacher';
-  if (!isTeacher || currentProfile.prep_time_yearly <= 0) {
+  await ensureYearSettings();
+  // The prep block follows the year of the selected day: that year's settings and PREP punches.
+  var prepYear = yearOfDate(dateStr);
+  var yearProfile = profileForYear(prepYear);
+  var isTeacher = yearProfile.role === 'teacher';
+  if (!isTeacher || yearProfile.prep_time_yearly <= 0) {
     document.getElementById('prepTimeSection').style.display = 'none';
     return;
   }
 
   document.getElementById('prepTimeSection').style.display = 'block';
   const weekStart = getWeekStart(dateStr);
-  const weeklyHours = Math.round((currentProfile.prep_time_yearly / DEFAULTS.WORKING_WEEKS_PER_YEAR) * 10) / 10;
+  const weeklyHours = Math.round((yearProfile.prep_time_yearly / DEFAULTS.WORKING_WEEKS_PER_YEAR) * 10) / 10;
 
   // Check if already logged this week
   const { data } = await db
@@ -449,26 +494,39 @@ async function loadPrepTimeStatus(dateStr) {
 
   document.getElementById('prepTimeUndo').style.display = logged ? 'inline-flex' : 'none';
 
-  // Year progress
-  var { data: allPrep } = await db.from('time_punches').select('notes')
-    .eq('user_id', currentProfile.id).eq('punch_type', 'PREP');
+  // Year progress: PREP punches dated in the year of the selected day
+  var { data: allPrep } = await db.from('time_punches').select('notes, date')
+    .eq('user_id', currentProfile.id).eq('punch_type', 'PREP')
+    .gte('date', prepYear + '-01-01').lte('date', prepYear + '-12-31');
   var totalLogged = 0;
   (allPrep || []).forEach(function(p) {
     var match = (p.notes || '').match(/Hours:\s*([\d.]+)/);
     if (match) totalLogged += parseFloat(match[1]);
   });
   var yearProgress = document.getElementById('prepYearProgress');
-  if (yearProgress) yearProgress.textContent = Math.round(totalLogged * 10) / 10 + 'h / ' + currentProfile.prep_time_yearly + 'h';
+  if (yearProgress) yearProgress.textContent = Math.round(totalLogged * 10) / 10 + 'h / ' + yearProfile.prep_time_yearly + 'h';
 
-  // Check for missed weeks (smart: exclude holiday/school holiday weeks)
-  await checkMissedPrepWeeks(allPrep || []);
+  // Check for missed weeks (smart: exclude holiday/school holiday weeks). The alert is always
+  // about the CURRENT year, so when the selected day is in another year its PREP punches are
+  // loaded apart.
+  var currentYear = new Date().getFullYear();
+  var currentYearPrep = allPrep || [];
+  if (prepYear !== currentYear) {
+    var cyRes = await db.from('time_punches').select('notes, date')
+      .eq('user_id', currentProfile.id).eq('punch_type', 'PREP')
+      .gte('date', currentYear + '-01-01').lte('date', currentYear + '-12-31');
+    currentYearPrep = cyRes.data || [];
+  }
+  await checkMissedPrepWeeks(currentYearPrep);
 }
 
+// allPrepPunches: this user's PREP punches of the current year.
 async function checkMissedPrepWeeks(allPrepPunches) {
+  await ensureYearSettings();
   var year = new Date().getFullYear();
   var yearStart = year + '-01-01';
   var today = formatDate(new Date());
-  var weeklyHours = Math.round((currentProfile.prep_time_yearly / DEFAULTS.WORKING_WEEKS_PER_YEAR) * 10) / 10;
+  var weeklyHours = Math.round((profileForYear(year).prep_time_yearly / DEFAULTS.WORKING_WEEKS_PER_YEAR) * 10) / 10;
 
   // Load school holidays
   var { data: schoolHols } = await db.from('school_holidays').select('*');
@@ -573,7 +631,7 @@ function showMissedWeeks() {
     return;
   }
 
-  var weeklyHours = Math.round((currentProfile.prep_time_yearly / DEFAULTS.WORKING_WEEKS_PER_YEAR) * 10) / 10;
+  var weeklyHours = Math.round((profileForYear(new Date().getFullYear()).prep_time_yearly / DEFAULTS.WORKING_WEEKS_PER_YEAR) * 10) / 10;
   var monthNames = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
 
   var html = window._missedPrepWeeks.map(function(ws) {
@@ -591,7 +649,11 @@ function showMissedWeeks() {
 }
 
 async function logMissedWeek(weekStart) {
-  var weeklyHours = Math.round((currentProfile.prep_time_yearly / DEFAULTS.WORKING_WEEKS_PER_YEAR) * 10) / 10;
+  await ensureYearSettings();
+  // Hours of the year the week belongs to
+  var weekYear = yearOfDate(weekStart);
+  var weekProfile = profileForYear(weekYear);
+  var weeklyHours = Math.round((weekProfile.prep_time_yearly / DEFAULTS.WORKING_WEEKS_PER_YEAR) * 10) / 10;
   var btn = document.getElementById('missedBtn-' + weekStart);
   var row = document.getElementById('missedRow-' + weekStart);
 
@@ -643,11 +705,11 @@ async function logMissedWeek(weekStart) {
         textEl.textContent = window._missedPrepWeeks.length + ' semana' + (window._missedPrepWeeks.length > 1 ? 's' : '') + ' sin registrar horas no lectivas (' + (window._missedPrepWeeks.length * weeklyHours).toFixed(1) + 'h)';
       }
     }
-    // Update year progress
+    // Update year progress (it shows the year of the selected day: only when the week is in it)
     var yearProgress = document.getElementById('prepYearProgress');
-    if (yearProgress) {
+    if (yearProgress && weekYear === yearOfDate(formatDate(selectedDate))) {
       var current = parseFloat(yearProgress.textContent) || 0;
-      yearProgress.textContent = (current + weeklyHours).toFixed(1) + 'h / ' + currentProfile.prep_time_yearly + 'h';
+      yearProgress.textContent = (current + weeklyHours).toFixed(1) + 'h / ' + weekProfile.prep_time_yearly + 'h';
     }
   }, 600);
 
@@ -655,9 +717,11 @@ async function logMissedWeek(weekStart) {
 }
 
 async function togglePrepTime() {
+  await ensureYearSettings();
   const dateStr = formatDate(selectedDate);
   const weekStart = getWeekStart(dateStr);
-  const weeklyHours = Math.round((currentProfile.prep_time_yearly / DEFAULTS.WORKING_WEEKS_PER_YEAR) * 10) / 10;
+  // Same profile as the prep block: the settings of the selected day's year
+  const weeklyHours = Math.round((profileForYear(yearOfDate(dateStr)).prep_time_yearly / DEFAULTS.WORKING_WEEKS_PER_YEAR) * 10) / 10;
 
   // Check if already logged
   const { data: existing } = await db
@@ -723,6 +787,7 @@ function getWeekStart(dateStr) {
 // ========================================
 
 async function loadHolidaySummary() {
+  await ensureYearSettings();
   const { data: holidays, error } = await db
     .from('holiday_requests')
     .select('*')
@@ -745,7 +810,12 @@ async function loadHolidaySummary() {
     unpaidUsed: 0, unpaidPending: 0
   };
 
+  // The balances are those of the current year: a request counts in the year of its start_date.
+  // (The list below still shows every request.)
+  var summaryYear = new Date().getFullYear();
+  var summaryProfile = profileForYear(summaryYear);
   (holidays || []).forEach(h => {
+    if (yearOfDate(h.start_date) !== summaryYear) return;
     const days = h.days || 0;
     if (h.type === 'Annual') h.status === 'Approved' ? summary.annualUsed += days : summary.annualPending += days;
     else if (h.type === 'Personal') h.status === 'Approved' ? summary.personalUsed += days : summary.personalPending += days;
@@ -756,10 +826,10 @@ async function loadHolidaySummary() {
     else if (h.type === 'PermisoNoRet') h.status === 'Approved' ? summary.unpaidUsed += days : summary.unpaidPending += days;
   });
 
-  const annualTotal = currentProfile.annual_days || DEFAULTS.ANNUAL_DAYS;
-  const personalTotal = currentProfile.personal_days || DEFAULTS.PERSONAL_DAYS;
-  const schoolTotal = currentProfile.school_days || DEFAULTS.SCHOOL_DAYS;
-  const medApptTotal = currentProfile.med_appt_hours || DEFAULTS.MEDICAL_APPT_HOURS;
+  const annualTotal = summaryProfile.annual_days || DEFAULTS.ANNUAL_DAYS;
+  const personalTotal = summaryProfile.personal_days || DEFAULTS.PERSONAL_DAYS;
+  const schoolTotal = summaryProfile.school_days || DEFAULTS.SCHOOL_DAYS;
+  const medApptTotal = summaryProfile.med_appt_hours || DEFAULTS.MEDICAL_APPT_HOURS;
 
   const annualRemaining = annualTotal - summary.annualUsed - summary.annualPending;
   const personalRemaining = personalTotal - summary.personalUsed - summary.personalPending;
@@ -821,8 +891,8 @@ function renderHolidayRequests(requests) {
   container.innerHTML = sorted.map(r => {
     const typeConfig = HOLIDAY_TYPES[r.type] || { emoji: '📅', shortName: r.type, color: 'annual' };
     const statusClass = r.status.toLowerCase();
-    const startDate = new Date(r.start_date).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
-    const endDate = new Date(r.end_date).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
+    const startDate = new Date(r.start_date).toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' });
+    const endDate = new Date(r.end_date).toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' });
     // Only allow dismissing Approved/Rejected requests — keep Pending visible so the employee tracks them
     const canDismiss = r.status !== 'Pending';
     const amount = typeConfig.isHoursBased ? (r.days + 'h') : (r.days + ' día' + (r.days !== 1 ? 's' : ''));
@@ -843,6 +913,7 @@ function renderHolidayRequests(requests) {
 async function submitHolidayRequest() {
   const type = document.querySelector('.holiday-type-btn.selected')?.dataset.type;
   if (!type) { showToast('Selecciona un tipo', 'error'); return; }
+  await ensureYearSettings();
 
   const reason = document.getElementById('holidayReason')?.value || '';
 
@@ -880,10 +951,10 @@ async function submitHolidayRequest() {
     if (pHours <= 0) { showToast('Indica las horas previstas ese día', 'error'); return; }
     pHours = Math.round(pHours * 10) / 10;
 
-    // Contingent check (distinct dates per motive this year)
+    // Contingent check (distinct dates per motive in the year of the requested date)
     var motiveDef = (typeof PERMISO_MOTIVES !== 'undefined') ? PERMISO_MOTIVES.find(function(m){ return m.code === motive; }) : null;
     if (motiveDef && motiveDef.dayLimit != null) {
-      var usedCounts = permisoUsedByMotive();
+      var usedCounts = permisoUsedByMotive(yearOfDate(pDate));
       var usedDates = new Set();
       (holidayRequestsCache || []).forEach(function(h){
         if (h.type === 'Permiso' && h.permiso_motive === motive && h.status !== 'Rejected') usedDates.add(h.start_date);
@@ -917,10 +988,12 @@ async function submitHolidayRequest() {
     if (type === 'PermisoNoRet' && !reason.trim()) { showToast('El motivo es obligatorio para Permiso No Retribuido', 'error'); return; }
     const days = calculateWorkingDays(startDate, endDate);
 
-    // Contingent check for unpaid leave
+    // Contingent check for unpaid leave: the contingent and the used days of the year of the start date
     if (type === 'PermisoNoRet') {
-      var unpaidTotal = currentProfile.unpaid_days != null ? currentProfile.unpaid_days : 10;
-      var unpaidUsed = (holidayRequestsCache || []).filter(function(h){ return h.type === 'PermisoNoRet' && h.status !== 'Rejected'; })
+      var unpaidYear = yearOfDate(startDate);
+      var unpaidProfile = profileForYear(unpaidYear);
+      var unpaidTotal = unpaidProfile.unpaid_days != null ? unpaidProfile.unpaid_days : 10;
+      var unpaidUsed = (holidayRequestsCache || []).filter(function(h){ return h.type === 'PermisoNoRet' && h.status !== 'Rejected' && yearOfDate(h.start_date) === unpaidYear; })
         .reduce(function(s, h){ return s + (h.days || 0); }, 0);
       if (unpaidUsed + days > unpaidTotal) {
         showToast('Supera tu contingente de permiso no retribuido (' + unpaidTotal + ' días, te quedan ' + Math.max(0, unpaidTotal - unpaidUsed) + ')', 'error');
@@ -970,9 +1043,13 @@ function calculateWorkingDays(startDate, endDate) {
 
 async function loadProgress() {
   try {
+  await ensureYearSettings();
   const year = new Date().getFullYear();
   const yearStart = `${year}-01-01`;
+  const yearEnd = `${year}-12-31`;
   const today = formatDate(new Date());
+  // This year's settings (leave days, contract dates, rate, adjustment)
+  const yearProfile = profileForYear(year);
 
   // Get all punches for the year
   const { data: punches } = await db
@@ -1032,18 +1109,18 @@ async function loadProgress() {
   }
 
   // Teacher progress (same as admin getTeacherProgress)
-  var nominalYearly = currentProfile.expected_yearly_hours || DEFAULTS.EXPECTED_YEARLY_HOURS;
+  var nominalYearly = yearProfile.expected_yearly_hours || DEFAULTS.EXPECTED_YEARLY_HOURS;
   var expectedYearly = nominalYearly;
-  var progressTarget = progressTargetHours(currentProfile, DEFAULTS.EXPECTED_YEARLY_HOURS);
-  var annualDays = currentProfile.annual_days || DEFAULTS.ANNUAL_DAYS;
-  var personalDays = currentProfile.personal_days || DEFAULTS.PERSONAL_DAYS;
-  var schoolDays = currentProfile.school_days || DEFAULTS.SCHOOL_DAYS;
+  var progressTarget = progressTargetHours(yearProfile, DEFAULTS.EXPECTED_YEARLY_HOURS);
+  var annualDays = yearProfile.annual_days || DEFAULTS.ANNUAL_DAYS;
+  var personalDays = yearProfile.personal_days || DEFAULTS.PERSONAL_DAYS;
+  var schoolDays = yearProfile.school_days || DEFAULTS.SCHOOL_DAYS;
   var allocatedDays = Math.max(0, annualDays - 3) + personalDays + schoolDays;
 
   // Partial-year contract: exclude working days outside [contract_start, contract_end] and
   // prorate the yearly target + holiday allocation to that window (mirrors getTeacherProgress).
-  var contractStart = currentProfile.contract_start || null;
-  var contractEnd = currentProfile.contract_end || null;
+  var contractStart = yearProfile.contract_start || null;
+  var contractEnd = yearProfile.contract_end || null;
   var outsideContract = function(d) {
     return (contractStart && d < contractStart) || (contractEnd && d > contractEnd);
   };
@@ -1071,11 +1148,11 @@ async function loadProgress() {
   var passedWorkingDays = Math.max(0, passedCount - holidaysTakenOnPassed);
   var progressRatio = totalWorkingDays > 0 ? passedWorkingDays / totalWorkingDays : 0;
 
-  // Jornada changes during the year (own rows only, via RLS)
+  // Jornada changes up to the end of this year (own rows only, via RLS)
   const segRes = await db.from('jornada_segments').select('valid_from, yearly_hours')
     .eq('profile_id', currentProfile.id).order('valid_from');
   if (segRes.error) throw segRes.error;
-  var jt = computeJornadaTargets({ profile: currentProfile, segments: segRes.data || [], fallback: DEFAULTS.EXPECTED_YEARLY_HOURS,
+  var jt = computeJornadaTargets({ profile: yearProfile, segments: jornadaSegmentsForYear(segRes.data || [], year), fallback: DEFAULTS.EXPECTED_YEARLY_HOURS,
     allWorkingDays: allWD, passedWorkingDays: passedWD, holidayDates: teacherHolidayDates,
     contractStart: contractStart, contractEnd: contractEnd, windowFraction: windowFraction,
     totalWorkingDays: totalWorkingDays, progressRatio: progressRatio, todayStr: today });
@@ -1092,15 +1169,23 @@ async function loadProgress() {
     }
   });
 
-  // Paid hours
-  const { data: paidData } = await db.from('paid_hours').select('hours').eq('user_id', currentProfile.id);
-  var paidTotal = (paidData || []).reduce(function(s, p) { return s + (parseFloat(p.hours) || 0); }, 0);
+  // Paid hours dated in this year
+  const { data: paidData } = await db.from('paid_hours').select('hours, date').eq('user_id', currentProfile.id);
+  var paidTotal = (paidData || []).reduce(function(s, p) {
+    var pd = p.date || '';
+    return (pd >= yearStart && pd <= yearEnd) ? s + (parseFloat(p.hours) || 0) : s;
+  }, 0);
 
-  // Hours-based paid absences credited as worked time: Visita Médica + Permiso Retribuido
-  var medApptHours = (holidays || []).filter(function(h){ return h.type === 'MedAppt'; })
-    .reduce(function(s, h){ return s + (parseFloat(h.days) || 0); }, 0);
-  var permisoHours = (holidays || []).filter(function(h){ return h.type === 'Permiso'; })
-    .reduce(function(s, h){ return s + (parseFloat(h.days) || 0); }, 0);
+  // Hours-based paid absences credited as worked time: Visita Médica + Permiso Retribuido,
+  // dated from 1 January to today (same bound as the admin panel)
+  var creditedInRange = function(type, from, to) {
+    return (holidays || []).filter(function(h) {
+      var hd = h.start_date || '';
+      return h.type === type && hd >= from && hd <= to;
+    }).reduce(function(s, h) { return s + (parseFloat(h.days) || 0); }, 0);
+  };
+  var medApptHours = creditedInRange('MedAppt', yearStart, today);
+  var permisoHours = creditedInRange('Permiso', yearStart, today);
 
   var adjustedTotal = totalHours - paidTotal + medicalHours + medApptHours + permisoHours;
   var expectedToDate = jt.expectedToDate;
@@ -1108,18 +1193,76 @@ async function loadProgress() {
   var progressDenom = jt.progressDenom;
   var percent = progressDenom > 0 ? (adjustedTotal / progressDenom) * 100 : 0;
 
-  const progressBar = document.getElementById('progressBar');
+  // ----- Monthly card: progress of the current month -----
+  // Target = sum over the month's available working days (weekday, not a festivo, inside the
+  // contract, not on approved full-day leave) of that day's hours per working day: the same
+  // per-day rate the annual figure uses. Net hours follow the annual rule: worked - paid hours
+  // dated in the month + credited baja / visita médica / permiso retribuido.
+  var monthNames = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
+    'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+  var nowDate = new Date();
+  var monthStart = formatDate(new Date(nowDate.getFullYear(), nowDate.getMonth(), 1));
+  var monthEnd = formatDate(new Date(nowDate.getFullYear(), nowDate.getMonth() + 1, 0));
+  var yesterday = formatDate(new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - 1));
+  var winStart = (contractStart && contractStart > monthStart) ? contractStart : monthStart;
+  var winEnd = (contractEnd && contractEnd < monthEnd) ? contractEnd : monthEnd;
+  var monthExclude = new Set(schoolHolidayDates);
+  teacherHolidayDates.forEach(function(d) { monthExclude.add(d); });
+  var noTarget = { expected: 0, denom: 0 };
+  // Whole month: the bar fills against it. Up to yesterday: the pace (colour) is measured against it,
+  // so nobody reads "behind" in the morning before punching out.
+  var monthFull = winStart <= winEnd ? jt.periodExpected(winStart, winEnd, monthExclude) : noTarget;
+  var toDateEnd = winEnd < yesterday ? winEnd : yesterday;
+  var monthToDate = winStart <= toDateEnd ? jt.periodExpected(winStart, toDateEnd, monthExclude) : noTarget;
+
+  var monthWorked = calculateTotalHours((punches || []).filter(function(p) { return p.date >= monthStart && p.date <= today; }));
+  var monthPaid = (paidData || []).reduce(function(s, p) {
+    var pd = p.date || '';
+    return (pd >= monthStart && pd <= monthEnd) ? s + (parseFloat(p.hours) || 0) : s;
+  }, 0);
+  var monthCredit = 0;
+  (holidays || []).filter(function(h) { return h.type === 'Medical'; }).forEach(function(h) {
+    var mStart = h.start_date > monthStart ? h.start_date : monthStart;
+    var mEnd = h.end_date < today ? h.end_date : today;
+    if (mStart <= mEnd) monthCredit += jt.creditForRange(mStart, mEnd, schoolHolidayDates);
+  });
+  monthCredit += creditedInRange('MedAppt', monthStart, today) + creditedInRange('Permiso', monthStart, today);
+  var monthNet = monthWorked - monthPaid + monthCredit;
+  var monthPercent = monthFull.denom > 0 ? Math.round((monthNet / monthFull.denom) * 100) : 0;
+  var monthPace = monthToDate.denom > 0 ? Math.round((monthNet / monthToDate.denom) * 100) : 100;
+  var monthStatus = monthPace >= 98 ? 'on-track' : monthPace >= 80 ? 'warning' : 'behind';
+
+  var monthTitleEl = document.getElementById('monthProgressTitle');
+  var monthHoursEl = document.getElementById('monthProgressHours');
+  var monthBarEl = document.getElementById('monthProgressBar');
+  var monthPercentEl = document.getElementById('monthProgressPercent');
+  var monthExpectedEl = document.getElementById('monthProgressExpected');
+  if (monthTitleEl) monthTitleEl.textContent = 'Progreso de ' + monthNames[nowDate.getMonth()];
+  if (monthHoursEl) monthHoursEl.textContent = monthNet.toFixed(1) + 'h / ' + Math.round(monthFull.expected) + 'h';
+  if (monthBarEl) {
+    monthBarEl.style.width = Math.min(Math.max(monthPercent, 0), 100) + '%';
+    monthBarEl.className = 'progress-bar ' + monthStatus;
+  }
+  if (monthPercentEl) {
+    monthPercentEl.textContent = monthPercent + '%';
+    monthPercentEl.className = 'progress-percent ' + monthStatus;
+  }
+  if (monthExpectedEl) monthExpectedEl.textContent = Math.round(monthToDate.expected) + 'h esperadas hasta ayer';
+
+  // ----- Annual figures: the small line under the monthly bar (same numbers as before) -----
+  const annualLabel = document.getElementById('annualProgressLabel');
   const progressPercent = document.getElementById('progressPercent');
   const progressHours = document.getElementById('progressHours');
   const progressExpected = document.getElementById('progressExpected');
 
   var roundedPercent = Math.round(percent);
   const status = roundedPercent >= 98 ? 'on-track' : roundedPercent >= 80 ? 'warning' : 'behind';
-  progressBar.style.width = Math.min(roundedPercent, 100) + '%';
-  progressBar.className = 'progress-bar ' + status;
-  progressPercent.textContent = roundedPercent + '%';
-  progressPercent.className = 'progress-percent ' + status;
-  progressHours.textContent = adjustedTotal.toFixed(1) + 'h / ' + Math.round(expectedYearly) + 'h';
+  if (annualLabel) annualLabel.textContent = 'Año ' + year;
+  if (progressPercent) {
+    progressPercent.textContent = roundedPercent + '%';
+    progressPercent.className = 'progress-percent ' + status;
+  }
+  if (progressHours) progressHours.textContent = adjustedTotal.toFixed(1) + 'h / ' + Math.round(expectedYearly) + 'h';
   if (progressExpected) progressExpected.textContent = Math.round(expectedToDate) + 'h esperadas';
   } catch (err) {
     console.error('Error loading progress:', err);
@@ -1290,10 +1433,11 @@ function selectHolidayType(btn, type) {
   }
 }
 
-// Count distinct dates already used per Permiso motive this year (approved + pending)
-function permisoUsedByMotive() {
+// Count distinct dates already used per Permiso motive in a year (approved + pending).
+// year: optional, defaults to the current year.
+function permisoUsedByMotive(year) {
   var used = {};
-  var year = new Date().getFullYear();
+  if (!year) year = new Date().getFullYear();
   (holidayRequestsCache || []).forEach(function(h) {
     if (h.type !== 'Permiso' || !h.permiso_motive) return;
     if (h.status === 'Rejected') return;
@@ -1360,8 +1504,9 @@ function setCurrentTime() {
 // ========================================
 // INCOMPLETE PUNCH DETECTION
 // ========================================
-// Flags days (current year, up to today) where the number of IN punches
-// doesn't match the number of OUT punches — i.e. a missing entrada/salida.
+// Flags days (current year or the last 60 days, whichever starts earlier, up to today) where the
+// number of IN punches doesn't match the number of OUT punches — i.e. a missing entrada/salida.
+// The 60 days keep late-December days in the banner after 1 January.
 
 async function checkIncompletePunches() {
   var bannerEl = document.getElementById('incompleteBanner');
@@ -1370,8 +1515,11 @@ async function checkIncompletePunches() {
   var year = new Date().getFullYear();
   var yearStart = year + '-01-01';
   var today = formatDate(new Date());
+  var sixtyDaysAgo = new Date();
+  sixtyDaysAgo.setDate(sixtyDaysAgo.getDate() - 60);
+  var scanStart = formatDate(sixtyDaysAgo) < yearStart ? formatDate(sixtyDaysAgo) : yearStart;
 
-  // Scan prior days of the current year only. Today is excluded on purpose: a person
+  // Scan prior days from scanStart. Today is excluded on purpose: a person
   // who has clocked IN but not yet OUT is legitimately "incomplete" mid-shift — flagging
   // it would be a false alarm. A truly forgotten punch from today surfaces tomorrow.
   var { data: punches, error } = await db
@@ -1379,7 +1527,7 @@ async function checkIncompletePunches() {
     .select('date, punch_type')
     .eq('user_id', currentProfile.id)
     .in('punch_type', ['IN', 'OUT'])
-    .gte('date', yearStart)
+    .gte('date', scanStart)
     .lt('date', today);
 
   if (error) {

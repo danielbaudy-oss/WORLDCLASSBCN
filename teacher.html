@@ -12,7 +12,7 @@
   <link rel="icon" type="image/png" href="e.png">
   <link rel="manifest" href="manifest.json">
   <title>WorldClass BCN - Fichaje</title>
-  <link rel="stylesheet" href="css/styles.css?v=20261117g">
+  <link rel="stylesheet" href="css/styles.css?v=20261231a">
 </head>
 <body class="teacher-body">
   <div class="container">
@@ -72,20 +72,26 @@
         <div id="incompleteList" style="display:none;margin-top:12px"></div>
       </div>
 
-      <!-- Progress Card (below day) -->
+      <!-- Progress Card (below day): progress of the current month; the annual figures as a small line below -->
       <div class="progress-card">
         <div class="progress-card-header">
-          <span class="progress-card-title">Progreso Anual</span>
-          <span class="progress-card-hours" id="progressHours">--</span>
+          <span class="progress-card-title" id="monthProgressTitle">Progreso del mes</span>
+          <span class="progress-card-hours" id="monthProgressHours">--</span>
         </div>
         <div class="progress-container">
           <div class="progress-bar-wrapper">
-            <div class="progress-bar on-track" id="progressBar" style="width:0%"></div>
+            <div class="progress-bar on-track" id="monthProgressBar" style="width:0%"></div>
           </div>
           <div class="progress-text">
-            <span class="progress-percent on-track" id="progressPercent">--%</span>
-            <span class="progress-expected" id="progressExpected">--h esperadas</span>
+            <span class="progress-percent on-track" id="monthProgressPercent">--%</span>
+            <span class="progress-expected" id="monthProgressExpected">--h esperadas hasta ayer</span>
           </div>
+        </div>
+        <div class="progress-annual">
+          <span id="annualProgressLabel">Año</span>
+          <span id="progressHours">--</span>
+          <span class="progress-percent on-track" id="progressPercent">--%</span>
+          <span id="progressExpected">--h esperadas</span>
         </div>
       </div>
 
@@ -318,7 +324,7 @@
     // Cache-busting: live timestamp on localhost; fixed release version in production.
     // BUMP APP_VERSION on every release so browsers fetch fresh CSS/JS (also update the
     // ?v= on the stylesheet <link> in <head>). Keep these in sync.
-    var APP_VERSION = '20261117g';
+    var APP_VERSION = '20261231a';
     var V = (location.hostname === 'localhost' || location.hostname === '127.0.0.1') ? '?v=' + Date.now() : '?v=' + APP_VERSION;
     document.write('<script src="js/supabase-config.js'+V+'"><\/script><script src="js/auth.js'+V+'"><\/script><script src="js/teacher.js'+V+'"><\/script><script src="js/chat-widget.js'+V+'"><\/script>');
   </script>

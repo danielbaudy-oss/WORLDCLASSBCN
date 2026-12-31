@@ -10,7 +10,7 @@
   <link rel="apple-touch-icon" href="https://i.ibb.co/93tykMkW/logo-1.png">
   <link rel="icon" type="image/png" href="https://i.ibb.co/93tykMkW/logo-1.png">
   <title>WorldClass BCN - Admin</title>
-  <link rel="stylesheet" href="css/admin.css?v=20261117g">
+  <link rel="stylesheet" href="css/admin.css?v=20261231a">
 </head>
 <body>
   <!-- Mobile Menu Button -->
@@ -444,7 +444,10 @@
         <div class="card">
           <div class="card-header">
             <h3 class="card-title">📊 Resumen de Permisos</h3>
-            <input type="text" class="search-input" id="overviewSearch" placeholder="🔍 Buscar empleados..." oninput="filterHolidayOverview()">
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+              <select id="leaveYearSelect" class="search-input" style="max-width:110px" onchange="changeLeaveYear(this.value)" title="Año"></select>
+              <input type="text" class="search-input" id="overviewSearch" placeholder="🔍 Buscar empleados..." oninput="filterHolidayOverview()">
+            </div>
           </div>
           <div style="overflow-x:auto">
             <table class="holiday-status-table">
@@ -735,7 +738,7 @@
   <!-- Scripts -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script>
-    var APP_VERSION = '20261117g';
+    var APP_VERSION = '20261231a';
     var V = (location.hostname === 'localhost' || location.hostname === '127.0.0.1') ? '?v=' + Date.now() : '?v=' + APP_VERSION;
     document.write('<script src="js/supabase-config.js'+V+'"><\/script><script src="js/auth.js'+V+'"><\/script><script src="js/admin.js'+V+'"><\/script><script src="js/chat-widget.js'+V+'"><\/script>');
   </script>

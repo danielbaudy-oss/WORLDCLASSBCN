@@ -120,14 +120,22 @@ const tools = [{ function_declarations: [
 async function executeTool(name: string, args: any, ctx: any, db: any) {
   if (name === "get_holidays") {
     const uid = ctx.adminAccess ? (args.user_id || ctx.userId) : ctx.userId;
-    const { data: p } = await db.from("profiles").select("annual_days, personal_days, school_days, med_appt_hours, unpaid_days").eq("id", uid).single();
-    const { data: h } = await db.from("holiday_requests").select("type, days, hours").eq("user_id", uid).eq("status", "Approved");
-    if (!p) return { error: "Perfil no encontrado" };
+    // Leave balances are per year: the current year in Europe/Madrid. A request counts in the year of its start_date.
+    const year = getSpainNow().getFullYear();
+    const { data: live } = await db.from("profiles").select("annual_days, personal_days, school_days, med_appt_hours, unpaid_days").eq("id", uid).single();
+    const { data: h } = await db.from("holiday_requests").select("type, days, hours, start_date").eq("user_id", uid).eq("status", "Approved");
+    if (!live) return { error: "Perfil no encontrado" };
+    // Allocations of that year: the saved row of a closed year (profile_year_settings) when it exists, else the profile.
+    const { data: ys } = await db.from("profile_year_settings").select("annual_days, personal_days, school_days, med_appt_hours, unpaid_days").eq("profile_id", uid).eq("year", year).maybeSingle();
+    const p = ys || live;
     const u: any = { Annual: 0, Personal: 0, School: 0, Medical: 0, MedAppt: 0, Permiso: 0, PermisoNoRet: 0 };
     // hours-based types (MedAppt, Permiso) store hours in the `days` column, same as day-based store days
-    for (const x of h || []) { u[x.type] = (u[x.type] || 0) + (x.days || 0); }
+    for (const x of h || []) {
+      if ((x.start_date || "").slice(0, 4) !== String(year)) continue;
+      u[x.type] = (u[x.type] || 0) + (x.days || 0);
+    }
     const unpaidCap = p.unpaid_days != null ? p.unpaid_days : 10;
-    return { Vacaciones: `${p.annual_days - u.Annual}/${p.annual_days} días`, "D.R. Empleado": `${p.personal_days - u.Personal}/${p.personal_days}`, "D.R. Empresa": `${p.school_days - u.School}/${p.school_days}`, "Visita Médica": `${p.med_appt_hours - u.MedAppt}/${p.med_appt_hours}h`, "Baja Médica": `${u.Medical} (sin límite)`, "Permiso Retribuido": `${Math.round(u.Permiso*10)/10}h usadas (cuentan como trabajadas; sin límite de horas)`, "Permiso No Retribuido": `${unpaidCap - u.PermisoNoRet}/${unpaidCap} días` };
+    return { "Año": year, Vacaciones: `${p.annual_days - u.Annual}/${p.annual_days} días`, "D.R. Empleado": `${p.personal_days - u.Personal}/${p.personal_days}`, "D.R. Empresa": `${p.school_days - u.School}/${p.school_days}`, "Visita Médica": `${p.med_appt_hours - u.MedAppt}/${p.med_appt_hours}h`, "Baja Médica": `${u.Medical} (sin límite)`, "Permiso Retribuido": `${Math.round(u.Permiso*10)/10}h usadas (cuentan como trabajadas; sin límite de horas)`, "Permiso No Retribuido": `${unpaidCap - u.PermisoNoRet}/${unpaidCap} días` };
   }
   if (name === "get_work_hours") {
     const uid = ctx.adminAccess ? (args.user_id || ctx.userId) : ctx.userId;
@@ -249,10 +257,14 @@ async function executeTool(name: string, args: any, ctx: any, db: any) {
       if (!args.start_date || !args.end_date) return { error: "Faltan las fechas (inicio y fin)." };
       if (!args.reason || !args.reason.trim()) return { error: "El motivo es obligatorio para el permiso no retribuido." };
       const reqDays = args.days || 0;
+      // Contingent of the year of the start date: cap from that year's saved row when it exists, else the profile
+      const year = String(args.start_date).slice(0, 4);
       const { data: prof } = await db.from("profiles").select("unpaid_days").eq("id", ctx.userId).single();
-      const cap = prof?.unpaid_days != null ? prof.unpaid_days : 10;
-      const { data: existing } = await db.from("holiday_requests").select("days").eq("user_id", ctx.userId).eq("type", "PermisoNoRet").neq("status", "Rejected");
-      const used = (existing || []).reduce((s: number, r: any) => s + (r.days || 0), 0);
+      const { data: ys } = await db.from("profile_year_settings").select("unpaid_days").eq("profile_id", ctx.userId).eq("year", Number(year)).maybeSingle();
+      const capSrc = ys || prof;
+      const cap = capSrc?.unpaid_days != null ? capSrc.unpaid_days : 10;
+      const { data: existing } = await db.from("holiday_requests").select("days, start_date").eq("user_id", ctx.userId).eq("type", "PermisoNoRet").neq("status", "Rejected");
+      const used = (existing || []).filter((r: any) => (r.start_date || "").slice(0, 4) === year).reduce((s: number, r: any) => s + (r.days || 0), 0);
       if (used + reqDays > cap) {
         return { error: `Supera el contingente de permiso no retribuido (${cap} días/año, te quedan ${Math.max(0, cap - used)}).` };
       }
@@ -392,7 +404,7 @@ async function executeTool(name: string, args: any, ctx: any, db: any) {
       const hrs = valid.reduce((a, p) => a + (new Date(`2000-01-01T${p.out_time}:00`).getTime() - new Date(`2000-01-01T${p.in_time}:00`).getTime()) / 3600000, 0);
       const result: any = { status: "needs_confirmation", resumen: { fichajes: summary || "Ninguno", dias: valid.length, horas: Math.round(hrs*100)/100 } };
       if (rejected.length > 0) result.excluidos = `${rejected.length} días excluidos (ya fichados, festivos, o fuera de rango). Detalle: ${rejected.slice(0,3).join(' ')}`;
-      if (!valid.length) { result.status = "all_rejected"; result.mensaje = "Ningún fichaje válido. Revisa el AÑO de las fechas (debe ser " + spainNow.getFullYear() + " salvo que el usuario diga otro). También puede ser que ya estén fichados o sean festivos."; }
+      if (!valid.length) { result.status = "all_rejected"; result.mensaje = "Ningún fichaje válido. Revisa el AÑO de las fechas (debe ser " + spainNow.getFullYear() + ", o " + (spainNow.getFullYear() - 1) + " si el mes mencionado es posterior al mes actual, salvo que el usuario diga otro). También puede ser que ya estén fichados o sean festivos."; }
       else result.mensaje = "Confirma para añadir.";
       return result;
     }
@@ -549,7 +561,8 @@ Reglas generales:
 
 FECHAS — REGLA CRÍTICA:
 - El año actual es ${week.year}. Cuando el usuario menciona un mes SIN año (ej. "enero", "todo marzo", "el 15 de abril"), SIEMPRE asume el año ${week.year}.
-- NUNCA uses un año anterior (${week.year - 1} o antes) salvo que el usuario lo diga EXPLÍCITAMENTE.
+- EXCEPCIÓN para FICHAJES y consultas de horas (siempre son del pasado): si el mes mencionado es POSTERIOR al mes actual (ej. hoy es enero y el usuario dice «diciembre» o «el 18 de diciembre»), se refiere al año anterior (${week.year - 1}).
+- Fuera de esa excepción, NUNCA uses un año anterior salvo que el usuario lo diga EXPLÍCITAMENTE.
 - Ejemplo: hoy es ${week.today}. Si el usuario dice "fichar enero", usa start_date=${week.year}-01-01 y end_date=${week.year}-01-31.
 - Los fichajes solo se permiten hasta ${DEFAULT_MAX_PAST_DAYS} días atrás; un año equivocado dará "fuera de rango".
 
@@ -572,7 +585,7 @@ Vacaciones y permisos (request_holiday):
 
 Fichajes (add_punches):
 - Para RANGOS (ej. "todo enero", "del 5 al 30", "esta semana"): usa SIEMPRE start_date, end_date, in_time, out_time, days_of_week. NUNCA uses el parámetro punches para rangos.
-- Usa el año ${week.year} para meses sin año (ver FECHAS arriba).
+- Usa el año ${week.year} para meses sin año, o ${week.year - 1} si el mes es posterior al mes actual (ver FECHAS arriba).
 - days_of_week: "workdays" (lun-vie por defecto), o días específicos "mon,wed,fri", o "all".
 - HORARIO QUE VARÍA POR DÍA: si las horas cambian según el día de la semana (ej. lun/mié 9:30-14:30, mar/jue 17:00-21:00, vie 11:30-14:30, sáb 9:30-13:30), usa el parámetro 'schedule' (JSON {mon:{in,out},tue:{in,out},...}) junto con start_date+end_date, en UNA SOLA llamada. NO hagas varias llamadas ni uses in_time/out_time en ese caso.
 - Los fichajes de días pasados están permitidos (hasta 180 días atrás). NO hay restricción por fecha de alta: un profe nuevo puede fichar fechas anteriores a su registro (p.ej. desde el inicio de su contrato), siempre dentro de los 180 días.

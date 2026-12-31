@@ -19,11 +19,15 @@ var cachedAdmins = null;
 var cachedPunches = null;
 var cachedAllPunches = null;   // includes PREP; cachedPunches is the IN/OUT subset
 var punchLoadPromise = null;   // de-dupes concurrent loads (see getYearPunches)
+var punchLoadKey = null;       // 'from|to' of the latest requested punch window
+var punchCacheKey = null;      // 'from|to' of the window held in cachedAllPunches
 var cachedHolidays = null;
 var cachedPaidHours = null;
 var cachedSchoolHolidays = null;
 var cachedJornadaSegments = null; // { profile_id: [rows sorted by valid_from] } (see getJornadaSegments)
 var jornadaLoadPromise = null;
+var cachedYearSettings = {};      // { year: { profile_id: profile_year_settings row } } (see getYearSettings)
+var yearSettingsPromises = {};    // { year: in-flight load }
 
 // ========================================
 // TASK 2.1: INIT, NAVIGATION, TABS
@@ -63,6 +67,7 @@ async function loadData(forceRefresh) {
     cachedPaidHours = null;
     cachedSchoolHolidays = null;
     cachedJornadaSegments = null;
+    cachedYearSettings = {};
   }
   updateMonthDisplay();
   updateWeekDisplay();
@@ -363,6 +368,39 @@ function getWeekRange() {
   var weekLabel = 'Sem ' + weekNum + ': ' + monday.getDate() + ' ' + monthNames[monday.getMonth()] + ' - ' + sunday.getDate() + ' ' + monthNames[sunday.getMonth()];
 
   return { start: start, end: end, weekLabel: weekLabel };
+}
+
+// Dates of the admin overview (tables, stats card, export). Every yearly figure is computed for
+// the YEAR OF THE VIEWED PERIOD, not for the calendar year of today: in January, going back to
+// "diciembre de 2026" shows 2026 with its final totals.
+//   cutoffDate = end of the viewed period, or today while the period is still running
+//   year       = year of cutoffDate; yearStart / yearEnd = its 1 January / 31 December
+//   asOf       = "today" inside that year (31 December when a past year is viewed)
+//   punchFrom / punchTo = punch window to load: the year so far plus a period that starts in
+//                the previous year (the week 28 dic - 3 ene)
+function viewYearInfo() {
+  var today = formatDate(new Date());
+  var periodRange = viewMode === 'monthly' ? getMonthRange() : getWeekRange();
+  var cutoffDate = periodRange.end < today ? periodRange.end : today;
+  var year = yearOfDate(cutoffDate);
+  var yearStart = year + '-01-01';
+  var yearEnd = year + '-12-31';
+  var asOf = today < yearEnd ? today : yearEnd;
+  return {
+    today: today, periodRange: periodRange, cutoffDate: cutoffDate,
+    year: year, yearStart: yearStart, yearEnd: yearEnd, asOf: asOf,
+    punchFrom: periodRange.start < yearStart ? periodRange.start : yearStart,
+    punchTo: asOf
+  };
+}
+
+// Identity of the overview view on screen: the navigation state (mode + month / week offset).
+// Each navigation starts its own set of loaders and the loads can finish out of order (the 2026
+// punch window is ~17 requests, a January window 1-2). A loader keeps the key it was started with
+// and renders only if it is still the current one, so an older, slower load never overwrites the
+// tables of the period on screen. Every skipped render has a newer loader that renders.
+function viewKey() {
+  return viewMode + '|' + (viewMode === 'monthly' ? monthOffset : weekOffset);
 }
 
 
@@ -985,11 +1023,14 @@ function countWorkingDays(startDate, endDate, schoolHolidayDates) {
   return count;
 }
 
-// Build a Set of all school holiday dates from school_holidays records
-function buildSchoolHolidayDateSet(schoolHolidays) {
+// Build a Set of all school holiday dates from school_holidays records.
+// year: the calendar year whose dates are kept (omitted = the current year); 'all' = every date
+// of every row (used for sums over a period that can cross a year boundary).
+function buildSchoolHolidayDateSet(schoolHolidays, year) {
   var dateSet = new Set();
   if (!schoolHolidays) return dateSet;
-  var year = new Date().getFullYear();
+  var allYears = year === 'all';
+  if (!year) year = new Date().getFullYear();
   var yearStart = year + '-01-01';
   var yearEnd = year + '-12-31';
   schoolHolidays.forEach(function(h) {
@@ -997,7 +1038,7 @@ function buildSchoolHolidayDateSet(schoolHolidays) {
     var end = new Date(h.end_date + 'T12:00:00');
     while (current <= end) {
       var dateStr = formatDate(current);
-      if (dateStr >= yearStart && dateStr <= yearEnd) {
+      if (allYears || (dateStr >= yearStart && dateStr <= yearEnd)) {
         dateSet.add(dateStr);
       }
       current.setDate(current.getDate() + 1);
@@ -1009,10 +1050,11 @@ function buildSchoolHolidayDateSet(schoolHolidays) {
 // Pre-compute working days for the year (weekdays minus school holidays)
 // Matches Code.js precomputeWorkingDays() exactly
 // asOfDate: optional cutoff date for "passed" working days (defaults to today)
-function precomputeWorkingDaysForYear(schoolHolidayDates, asOfDate) {
+// year: optional calendar year to compute (defaults to the current year)
+function precomputeWorkingDaysForYear(schoolHolidayDates, asOfDate, year) {
   var now = asOfDate ? new Date(asOfDate + 'T23:59:59') : new Date();
   now.setHours(0, 0, 0, 0);
-  var year = new Date().getFullYear();
+  if (!year) year = new Date().getFullYear();
   var yearStart = new Date(year, 0, 1);
   var yearEnd = new Date(year, 11, 31);
   var allWorkingDays = new Set();
@@ -1124,16 +1166,24 @@ function buildTeacherHolidayDates(holidays, userId) {
 
 async function loadStatsGrid(teacherData, adminData) {
   try {
+    // Dates and year of the viewed period (see viewYearInfo)
+    var vi = viewYearInfo();
+    var vk = viewKey();
+    var year = vi.year;
+    var yearStart = vi.yearStart;
+    var yearEnd = vi.yearEnd;
+    var periodRange = vi.periodRange;
+    var cutoffDate = vi.cutoffDate;
+
     // Use passed data or load fresh
     var teachers = teacherData;
     var admins = adminData;
 
     if (!teachers || !admins) {
-      // Load profiles
-      var res1 = await db.from('profiles').select('*').eq('role', 'teacher').eq('status', 'Active');
-      teachers = res1.data || [];
-      var res2 = await db.from('profiles').select('*').in('role', ['admin', 'super_admin']).eq('status', 'Active');
-      admins = res2.data || [];
+      // People of that year, with that year's settings
+      var roster = await getProfilesForYear(year);
+      teachers = roster.teachers;
+      admins = roster.admins;
     }
 
     // Load school holidays
@@ -1141,21 +1191,15 @@ async function loadStatsGrid(teacherData, adminData) {
       var shRes = await db.from('school_holidays').select('*');
       cachedSchoolHolidays = shRes.data || [];
     }
-    var schoolHolidayDates = buildSchoolHolidayDateSet(cachedSchoolHolidays);
+    var schoolHolidayDates = buildSchoolHolidayDateSet(cachedSchoolHolidays, year);
+    // Period-level sums can cross a year boundary (week 28 dic - 3 ene): every festivo counts there
+    var allHolidayDates = buildSchoolHolidayDateSet(cachedSchoolHolidays, 'all');
 
     // Load punches for the year
-    var year = new Date().getFullYear();
-    var yearStart = year + '-01-01';
-    var today = formatDate(new Date());
-
-    await getYearPunches(yearStart, today);
-
-    // Period range
-    var periodRange = viewMode === 'monthly' ? getMonthRange() : getWeekRange();
-    var cutoffDate = periodRange.end < today ? periodRange.end : today;
+    var yearPunches = inOutPunches(await getYearPunches(vi.punchFrom, vi.punchTo));
 
     // Pre-compute working days for the year using cutoff date
-    var precomputed = precomputeWorkingDaysForYear(schoolHolidayDates, cutoffDate);
+    var precomputed = precomputeWorkingDaysForYear(schoolHolidayDates, cutoffDate, year);
 
     // Load holiday requests for progress calculation
     if (!cachedHolidays) {
@@ -1171,6 +1215,9 @@ async function loadStatsGrid(teacherData, adminData) {
 
     var segMap = await getJornadaSegments();
 
+    // The period on screen changed while this load was running: its figures belong to another view
+    if (viewKey() !== vk) return;
+
     // Compute stats
     var allProfiles = teachers.concat(admins);
     var totalProgress = 0;
@@ -1181,7 +1228,7 @@ async function loadStatsGrid(teacherData, adminData) {
     var teacherOnTrackCount = 0;
 
     allProfiles.forEach(function(profile) {
-      var userPunches = cachedPunches.filter(function(p) { return p.user_id === profile.id; });
+      var userPunches = yearPunches.filter(function(p) { return p.user_id === profile.id; });
       var yearlyHours = calculateHoursFromPunches(userPunches, yearStart, cutoffDate);
       var periodHours = calculateHoursFromPunches(userPunches, periodRange.start, periodRange.end);
 
@@ -1198,10 +1245,10 @@ async function loadStatsGrid(teacherData, adminData) {
       var allocatedDays = Math.max(0, annualDays - 3) + personalDays + schoolDays;
       var progress = getTeacherProgress(precomputed, teacherHolidayDates, allocatedDays, profile.contract_start, profile.contract_end);
       // Targets per jornada segment (rate × share of working days), within the employment window
-      var jt = computeJornadaTargets({ profile: profile, segments: segMap[profile.id] || [], fallback: defaults.EXPECTED_YEARLY_HOURS,
+      var jt = computeJornadaTargets({ profile: profile, segments: jornadaSegmentsForYear(segMap[profile.id] || [], year), fallback: defaults.EXPECTED_YEARLY_HOURS,
         allWorkingDays: precomputed.allWorkingDays, passedWorkingDays: precomputed.passedWorkingDays, holidayDates: teacherHolidayDates,
         contractStart: profile.contract_start, contractEnd: profile.contract_end, windowFraction: progress.windowFraction,
-        totalWorkingDays: progress.totalWorkingDays, progressRatio: progress.progressRatio, todayStr: today });
+        totalWorkingDays: progress.totalWorkingDays, progressRatio: progress.progressRatio, todayStr: vi.asOf });
       expectedYearly = jt.expectedYearly;
       progressTarget = jt.progressTarget;
 
@@ -1214,7 +1261,7 @@ async function loadStatsGrid(teacherData, adminData) {
         var overlapStart = h.start_date > periodRange.start ? h.start_date : periodRange.start;
         var overlapEnd = h.end_date < periodRange.end ? h.end_date : periodRange.end;
         if (overlapStart <= overlapEnd) {
-          periodMedicalHours += jt.creditForRange(overlapStart, overlapEnd, schoolHolidayDates);
+          periodMedicalHours += jt.creditForRange(overlapStart, overlapEnd, allHolidayDates);
         }
       });
 
@@ -1266,10 +1313,12 @@ async function loadStatsGrid(teacherData, adminData) {
           yearlyMedApptHours += parseFloat(h.days) || 0;
         }
       });
+      // Paid hours of the viewed year only (dated 1 Jan - 31 Dec of that year)
       var yearlyPaidHours = 0;
       if (cachedPaidHours) {
         cachedPaidHours.filter(function(ph) { return ph.user_id === profile.id; }).forEach(function(ph) {
-          yearlyPaidHours += parseFloat(ph.hours) || 0;
+          var phDate = ph.date || '';
+          if (phDate >= yearStart && phDate <= yearEnd) yearlyPaidHours += parseFloat(ph.hours) || 0;
         });
       }
       var totalHours = yearlyHours - yearlyPaidHours + yearlyMedicalHours + yearlyMedApptHours;
@@ -1362,26 +1411,95 @@ function emailDistance(a, b) { // Levenshtein distance
 // loadTeachersTable / loadAdminWorkersTable, which run concurrently in loadData().
 // Previously each of the three started its own paginated fetch (~12 requests each, ~36 total)
 // because they all saw cachedPunches===null at the same moment.
-// Returns ALL punch types; cachedPunches is kept as the IN/OUT subset for existing callers.
+// Returns ALL punch types of the window [from, to]; cachedPunches is kept as the IN/OUT subset.
+// The cache and the in-flight load are keyed by the window ('from|to'): the viewed year can change
+// (december <-> january), so a window loaded for one year is never handed to a view of another.
+// Callers use the array this returns, not the globals. A finished load fills the globals only if
+// its window is still the latest one requested.
 // Invalidation: the many existing `cachedPunches = null` sites still work — a null cachedPunches
 // forces a reload here.
-async function getYearPunches(yearStart, today) {
-  if (cachedPunches && cachedAllPunches) return cachedAllPunches;
-  if (!punchLoadPromise) {
-    punchLoadPromise = fetchAllRows(function() {
-      return db.from('time_punches').select('id, user_id, date, time, punch_type, notes')
-        .gte('date', yearStart).lte('date', today);
-    }).then(function(res) {
-      cachedAllPunches = res.data || [];
-      cachedPunches = cachedAllPunches.filter(function(p) { return p.punch_type === 'IN' || p.punch_type === 'OUT'; });
+async function getYearPunches(from, to) {
+  var key = from + '|' + to;
+  if (cachedPunches && cachedAllPunches && punchCacheKey === key) return cachedAllPunches;
+  if (punchLoadPromise && punchLoadKey === key) return punchLoadPromise;
+  punchLoadKey = key;
+  var load = fetchAllRows(function() {
+    return db.from('time_punches').select('id, user_id, date, time, punch_type, notes')
+      .gte('date', from).lte('date', to);
+  }).then(function(res) {
+    var all = res.data || [];
+    if (punchLoadKey === key) {
+      cachedAllPunches = all;
+      cachedPunches = all.filter(function(p) { return p.punch_type === 'IN' || p.punch_type === 'OUT'; });
+      punchCacheKey = key;
       punchLoadPromise = null;
-      return cachedAllPunches;
-    }).catch(function(err) {
-      punchLoadPromise = null;
-      throw err;
-    });
+    }
+    return all;
+  }).catch(function(err) {
+    if (punchLoadKey === key) punchLoadPromise = null;
+    throw err;
+  });
+  punchLoadPromise = load;
+  return load;
+}
+
+// IN/OUT subset of a punch list (what the hour calculations use).
+function inOutPunches(punches) {
+  return (punches || []).filter(function(p) { return p.punch_type === 'IN' || p.punch_type === 'OUT'; });
+}
+
+// Saved settings of a closed year for everyone: { profile_id: profile_year_settings row }.
+// An empty object means the year has no saved rows (the live year): profiles is used as it is.
+// Memoised per year (same pattern as getJornadaSegments); throws on error so each caller's catch
+// shows its error state instead of silently computing a closed year with the live values.
+async function getYearSettings(year) {
+  if (cachedYearSettings[year]) return cachedYearSettings[year];
+  if (!yearSettingsPromises[year]) {
+    yearSettingsPromises[year] = db.from('profile_year_settings').select('*').eq('year', year)
+      .then(function(res) {
+        delete yearSettingsPromises[year];
+        if (res.error) {
+          console.error('Error loading year settings', res.error);
+          throw res.error;
+        }
+        var map = {};
+        (res.data || []).forEach(function(r) { map[r.profile_id] = r; });
+        cachedYearSettings[year] = map;
+        return map;
+      }, function(err) {
+        delete yearSettingsPromises[year];
+        throw err;
+      });
   }
-  return punchLoadPromise;
+  return yearSettingsPromises[year];
+}
+
+// The people listed for a year, each with that year's settings (applyYearSettings), by name.
+//   year with saved rows: the people who have a row for that year, with the row's role and status
+//                         (someone hired later is not part of that year)
+//   year without rows:    the live profiles
+// In both cases only status Active, and nobody whose contract ended before 1 January of that year.
+// Returns { all, teachers, admins }.
+async function getProfilesForYear(year) {
+  var settings = await getYearSettings(year);
+  var res = await db.from('profiles').select('*').order('name');
+  if (res.error) throw res.error;
+  var hasSaved = Object.keys(settings).length > 0;
+  var yearStart = year + '-01-01';
+  var all = [];
+  (res.data || []).forEach(function(p) {
+    var row = settings[p.id];
+    if (hasSaved && !row) return;
+    var yp = applyYearSettings(p, row);
+    if (yp.status !== 'Active') return;
+    if (yp.contract_end && yp.contract_end < yearStart) return;
+    all.push(yp);
+  });
+  return {
+    all: all,
+    teachers: all.filter(function(p) { return p.role === 'teacher'; }),
+    admins: all.filter(function(p) { return p.role === 'admin' || p.role === 'super_admin'; })
+  };
 }
 
 // Jornada history for everyone, loaded once and shared by the three concurrent loaders and the
@@ -1512,30 +1630,33 @@ async function loadTeachersTable() {
   if (!tbody) return;
 
   try {
-    // Load teachers
-    var tRes = await db.from('profiles').select('*').eq('role', 'teacher').eq('status', 'Active').order('name');
-    var teachers = tRes.data || [];
-    cachedTeachers = teachers;
+    // Dates and year of the viewed period (see viewYearInfo)
+    var vi = viewYearInfo();
+    var vk = viewKey();
+    var year = vi.year;
+    var yearStart = vi.yearStart;
+    var yearEnd = vi.yearEnd;
+    var periodRange = vi.periodRange;
+
+    // Cutoff date: for current period use today, for past periods use end of period
+    // This matches Code.js: progressDate = isCurrentMonth ? now : new Date(year, month, 0)
+    var cutoffDate = vi.cutoffDate;
+
+    // Load the teachers of that year, with that year's settings
+    var teachers = (await getProfilesForYear(year)).teachers;
 
     // Load school holidays
     if (!cachedSchoolHolidays) {
       var shRes = await db.from('school_holidays').select('*');
       cachedSchoolHolidays = shRes.data || [];
     }
-    var schoolHolidayDates = buildSchoolHolidayDateSet(cachedSchoolHolidays);
-
-    // Date ranges
-    var year = new Date().getFullYear();
-    var yearStart = year + '-01-01';
-    var today = formatDate(new Date());
-    var periodRange = viewMode === 'monthly' ? getMonthRange() : getWeekRange();
-
-    // Cutoff date: for current period use today, for past periods use end of period
-    // This matches Code.js: progressDate = isCurrentMonth ? now : new Date(year, month, 0)
-    var cutoffDate = periodRange.end < today ? periodRange.end : today;
+    var schoolHolidayDates = buildSchoolHolidayDateSet(cachedSchoolHolidays, year);
+    // Period-level sums can cross a year boundary (week 28 dic - 3 ene): every festivo counts there
+    var allHolidayDates = buildSchoolHolidayDateSet(cachedSchoolHolidays, 'all');
 
     // Load all punches for the year (IN/OUT + PREP) — shared with the other loaders
-    var allPunches = await getYearPunches(yearStart, today);
+    var allPunches = await getYearPunches(vi.punchFrom, vi.punchTo);
+    var yearPunches = inOutPunches(allPunches);
 
     // Load holiday requests (approved Medical for medical hours)
     if (!cachedHolidays) {
@@ -1551,8 +1672,12 @@ async function loadTeachersTable() {
 
     var segMap = await getJornadaSegments();
 
+    // The period on screen changed while this load was running: its rows belong to another view
+    if (viewKey() !== vk) return;
+    cachedTeachers = teachers;
+
     // Pre-compute working days for the year using cutoff date
-    var precomputed = precomputeWorkingDaysForYear(schoolHolidayDates, cutoffDate);
+    var precomputed = precomputeWorkingDaysForYear(schoolHolidayDates, cutoffDate, year);
 
     if (!teachers.length) {
       tbody.innerHTML = '<tr><td colspan="8" class="empty-state">No hay profesores activos</td></tr>';
@@ -1560,7 +1685,7 @@ async function loadTeachersTable() {
     }
 
     var rows = teachers.map(function(t) {
-      var userPunches = cachedPunches.filter(function(p) { return p.user_id === t.id; });
+      var userPunches = yearPunches.filter(function(p) { return p.user_id === t.id; });
       var userAllPunches = allPunches.filter(function(p) { return p.user_id === t.id; });
 
       // Period hours (monthly or weekly)
@@ -1569,9 +1694,12 @@ async function loadTeachersTable() {
       // Yearly hours (Jan 1 to cutoff date — end of period for past, today for current)
       var yearlyHours = calculateHoursFromPunches(userPunches, yearStart, cutoffDate);
 
-      // Paid hours (yearly)
+      // Paid hours (yearly: dated in the viewed year)
       var userPaidHours = cachedPaidHours.filter(function(ph) { return ph.user_id === t.id; });
-      var paidTotal = userPaidHours.reduce(function(sum, ph) { return sum + (parseFloat(ph.hours) || 0); }, 0);
+      var paidTotal = userPaidHours.reduce(function(sum, ph) {
+        var phDate = ph.date || '';
+        return (phDate >= yearStart && phDate <= yearEnd) ? sum + (parseFloat(ph.hours) || 0) : sum;
+      }, 0);
 
       // Medical hours: from approved Medical holiday_requests
       // Calculate as working days in the request period * (expected_yearly_hours / totalWorkingDays)
@@ -1592,11 +1720,11 @@ async function loadTeachersTable() {
       var allocatedDays = Math.max(0, annualDays - 3) + personalDays + schoolDays;
       var progress = getTeacherProgress(precomputed, teacherHolidayDates, allocatedDays, t.contract_start, t.contract_end);
       // Targets per jornada segment (rate × share of working days), within the employment window
-      var segs = segMap[t.id] || [];
+      var segs = jornadaSegmentsForYear(segMap[t.id] || [], year);
       var jt = computeJornadaTargets({ profile: t, segments: segs, fallback: DEFAULTS.EXPECTED_YEARLY_HOURS,
         allWorkingDays: precomputed.allWorkingDays, passedWorkingDays: precomputed.passedWorkingDays, holidayDates: teacherHolidayDates,
         contractStart: t.contract_start, contractEnd: t.contract_end, windowFraction: progress.windowFraction,
-        totalWorkingDays: progress.totalWorkingDays, progressRatio: progress.progressRatio, todayStr: today });
+        totalWorkingDays: progress.totalWorkingDays, progressRatio: progress.progressRatio, todayStr: vi.asOf });
       expectedYearly = jt.expectedYearly;
       progressTarget = jt.progressTarget;
 
@@ -1642,8 +1770,8 @@ async function loadTeachersTable() {
       var progressPercent = progressDenom > 0 ? (totalHours / progressDenom) * 100 : 0;
       progressPercent = Math.round(progressPercent);
 
-      // Prep time: from PREP punches
-      var prepPunches = userAllPunches.filter(function(p) { return p.punch_type === 'PREP'; });
+      // Prep time: from PREP punches of the viewed year (the punch window can start before 1 January)
+      var prepPunches = userAllPunches.filter(function(p) { return p.punch_type === 'PREP' && p.date >= yearStart; });
       var prepTimeTotal = 0;
       var prepWeeksLogged = new Set();
       prepPunches.forEach(function(p) {
@@ -1667,7 +1795,7 @@ async function loadTeachersTable() {
         var overlapStart = h.start_date > periodRange.start ? h.start_date : periodRange.start;
         var overlapEnd = h.end_date < periodRange.end ? h.end_date : periodRange.end;
         if (overlapStart <= overlapEnd) {
-          periodMedicalHours += jt.creditForRange(overlapStart, overlapEnd, schoolHolidayDates);
+          periodMedicalHours += jt.creditForRange(overlapStart, overlapEnd, allHolidayDates);
         }
       });
       periodMedicalHours = Math.round(periodMedicalHours * 10) / 10;
@@ -1712,7 +1840,7 @@ async function loadTeachersTable() {
       // × that day's hours per working day (jornada segment). Monthly view keeps the annual progress.
       var dispPercent = progressPercent, dispExpected = expectedToDate, dispStatus = status;
       if (viewMode === 'weekly') {
-        var periodHolidaySet = new Set(schoolHolidayDates);
+        var periodHolidaySet = new Set(allHolidayDates);
         teacherHolidayDates.forEach(function(dt) { periodHolidaySet.add(dt); });
         // Displayed "h esp" stays at the nominal rate; the % uses the progress-target rate.
         var pe = jt.periodExpected(periodRange.start, cutoffDate, periodHolidaySet);
@@ -1746,6 +1874,7 @@ async function loadTeachersTable() {
 
   } catch (err) {
     console.error('Error loading teachers table:', err);
+    if (vk && viewKey() !== vk) return; // a failed load of a view that is no longer on screen
     tbody.innerHTML = '<tr><td colspan="9" class="empty-state">Error al cargar datos</td></tr>';
   }
 }
@@ -1782,27 +1911,29 @@ async function loadAdminWorkersTable() {
   if (!tbody) return;
 
   try {
-    // Load admin workers
-    var aRes = await db.from('profiles').select('*').in('role', ['admin', 'super_admin']).eq('status', 'Active').order('name');
-    var admins = aRes.data || [];
-    cachedAdmins = admins;
+    // Dates and year of the viewed period (see viewYearInfo)
+    var vi = viewYearInfo();
+    var vk = viewKey();
+    var year = vi.year;
+    var yearStart = vi.yearStart;
+    var yearEnd = vi.yearEnd;
+    var periodRange = vi.periodRange;
+    var cutoffDate = vi.cutoffDate;
+
+    // Load the admin workers of that year, with that year's settings
+    var admins = (await getProfilesForYear(year)).admins;
 
     // Load school holidays
     if (!cachedSchoolHolidays) {
       var shRes = await db.from('school_holidays').select('*');
       cachedSchoolHolidays = shRes.data || [];
     }
-    var schoolHolidayDates = buildSchoolHolidayDateSet(cachedSchoolHolidays);
-
-    // Date ranges
-    var year = new Date().getFullYear();
-    var yearStart = year + '-01-01';
-    var today = formatDate(new Date());
-    var periodRange = viewMode === 'monthly' ? getMonthRange() : getWeekRange();
-    var cutoffDate = periodRange.end < today ? periodRange.end : today;
+    var schoolHolidayDates = buildSchoolHolidayDateSet(cachedSchoolHolidays, year);
+    // Period-level sums can cross a year boundary (week 28 dic - 3 ene): every festivo counts there
+    var allHolidayDates = buildSchoolHolidayDateSet(cachedSchoolHolidays, 'all');
 
     // Load punches (shared with the other loaders)
-    await getYearPunches(yearStart, today);
+    var yearPunches = inOutPunches(await getYearPunches(vi.punchFrom, vi.punchTo));
 
     // Load holidays
     if (!cachedHolidays) {
@@ -1818,8 +1949,12 @@ async function loadAdminWorkersTable() {
 
     var segMap = await getJornadaSegments();
 
+    // The period on screen changed while this load was running: its rows belong to another view
+    if (viewKey() !== vk) return;
+    cachedAdmins = admins;
+
     // Pre-compute working days for the year using cutoff date
-    var precomputed = precomputeWorkingDaysForYear(schoolHolidayDates, cutoffDate);
+    var precomputed = precomputeWorkingDaysForYear(schoolHolidayDates, cutoffDate, year);
 
     if (!admins.length) {
       tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No hay administradores activos</td></tr>';
@@ -1827,7 +1962,7 @@ async function loadAdminWorkersTable() {
     }
 
     var rows = admins.map(function(a) {
-      var userPunches = cachedPunches.filter(function(p) { return p.user_id === a.id; });
+      var userPunches = yearPunches.filter(function(p) { return p.user_id === a.id; });
 
       // Period hours
       var periodHours = calculateHoursFromPunches(userPunches, periodRange.start, periodRange.end);
@@ -1835,9 +1970,12 @@ async function loadAdminWorkersTable() {
       // Yearly hours (up to cutoff)
       var yearlyHours = calculateHoursFromPunches(userPunches, yearStart, cutoffDate);
 
-      // Paid hours
+      // Paid hours (yearly: dated in the viewed year)
       var userPaidHours = cachedPaidHours.filter(function(ph) { return ph.user_id === a.id; });
-      var paidTotal = userPaidHours.reduce(function(sum, ph) { return sum + (parseFloat(ph.hours) || 0); }, 0);
+      var paidTotal = userPaidHours.reduce(function(sum, ph) {
+        var phDate = ph.date || '';
+        return (phDate >= yearStart && phDate <= yearEnd) ? sum + (parseFloat(ph.hours) || 0) : sum;
+      }, 0);
 
       // Medical hours
       var userMedical = cachedHolidays.filter(function(h) {
@@ -1857,11 +1995,11 @@ async function loadAdminWorkersTable() {
       var allocatedDays = Math.max(0, annualDays - 3) + personalDays + schoolDays;
       var progress = getTeacherProgress(precomputed, teacherHolidayDates, allocatedDays, a.contract_start, a.contract_end);
       // Targets per jornada segment (rate × share of working days), within the employment window
-      var segs = segMap[a.id] || [];
+      var segs = jornadaSegmentsForYear(segMap[a.id] || [], year);
       var jt = computeJornadaTargets({ profile: a, segments: segs, fallback: ADMIN_DEFAULTS.EXPECTED_YEARLY_HOURS,
         allWorkingDays: precomputed.allWorkingDays, passedWorkingDays: precomputed.passedWorkingDays, holidayDates: teacherHolidayDates,
         contractStart: a.contract_start, contractEnd: a.contract_end, windowFraction: progress.windowFraction,
-        totalWorkingDays: progress.totalWorkingDays, progressRatio: progress.progressRatio, todayStr: today });
+        totalWorkingDays: progress.totalWorkingDays, progressRatio: progress.progressRatio, todayStr: vi.asOf });
       expectedYearly = jt.expectedYearly;
       progressTarget = jt.progressTarget;
 
@@ -1914,7 +2052,7 @@ async function loadAdminWorkersTable() {
         var overlapStart = h.start_date > periodRange.start ? h.start_date : periodRange.start;
         var overlapEnd = h.end_date < periodRange.end ? h.end_date : periodRange.end;
         if (overlapStart <= overlapEnd) {
-          periodMedicalHours += jt.creditForRange(overlapStart, overlapEnd, schoolHolidayDates);
+          periodMedicalHours += jt.creditForRange(overlapStart, overlapEnd, allHolidayDates);
         }
       });
       periodMedicalHours = Math.round(periodMedicalHours * 10) / 10;
@@ -1956,7 +2094,7 @@ async function loadAdminWorkersTable() {
       // Weekly view: progress vs THIS period's expected hours (not year-to-date).
       var dispPercent = progressPercent, dispExpected = expectedToDate, dispStatus = status;
       if (viewMode === 'weekly') {
-        var periodHolidaySet = new Set(schoolHolidayDates);
+        var periodHolidaySet = new Set(allHolidayDates);
         teacherHolidayDates.forEach(function(dt) { periodHolidaySet.add(dt); });
         // Displayed "h esp" stays at the nominal rate; the % uses the progress-target rate.
         var pe = jt.periodExpected(periodRange.start, cutoffDate, periodHolidaySet);
@@ -1988,6 +2126,7 @@ async function loadAdminWorkersTable() {
 
   } catch (err) {
     console.error('Error loading admin workers table:', err);
+    if (vk && viewKey() !== vk) return; // a failed load of a view that is no longer on screen
     tbody.innerHTML = '<tr><td colspan="8" class="empty-state">Error al cargar datos</td></tr>';
   }
 }
@@ -2480,17 +2619,39 @@ async function confirmDeletePunchAdmin(punchId, dateStr) {
 // TASK 7.1: EDIT TEACHER MODAL
 // ========================================
 
+// One amber line for the edit modals when the viewed year (or the current year) is closed, i.e.
+// has saved settings in profile_year_settings: the modal edits profiles, which is the next year.
+// Returns '' when no year is closed or the lookup fails.
+async function closedYearHintHtml() {
+  try {
+    var viewed = viewYearInfo().year;
+    var current = new Date().getFullYear();
+    var currentClosed = Object.keys(await getYearSettings(current)).length > 0;
+    var closed = null;
+    if (viewed !== current && Object.keys(await getYearSettings(viewed)).length) closed = viewed;
+    else if (currentClosed) closed = current;
+    if (!closed) return '';
+    // profiles holds the live year: the year after the current one once the current year is closed
+    var liveYear = currentClosed ? current + 1 : current;
+    return '<div class="form-hint" style="margin:-8px 0 16px;font-weight:600;color:#b45309">El año ' + closed +
+      ' está cerrado: sus ajustes quedaron guardados y no cambian. Lo que edites aquí se aplica a ' + liveYear + '.</div>';
+  } catch (err) {
+    return '';
+  }
+}
+
 async function openEditTeacherModal(userId) {
   var { data: profile, error } = await db.from('profiles').select('*').eq('id', userId).single();
   if (error || !profile) { showToast('Error al cargar perfil', 'error'); return; }
   if (!(await loadJornadaEdit('editTeacher', userId, profile))) return;
+  var closedYearHint = await closedYearHintHtml();
 
   var html = '<div style="margin-bottom:20px">' +
     '<div class="teacher-name" style="font-size:20px">' + profile.name + '</div>' +
     '<div class="teacher-email">' + (profile.email || '') + '</div>' +
     '<span class="type-badge teacher" style="margin-top:8px;display:inline-block">Profesor</span>' +
     (profile.status === 'Inactive' ? ' <span class="status-badge inactive">Inactivo</span>' : '') +
-  '</div>';
+  '</div>' + closedYearHint;
 
   // Jornada: periods list + this year's total + add/edit form (expected_yearly_hours = rate in force today)
   html += jornadaSectionHtml('editTeacher');
@@ -2630,6 +2791,7 @@ async function openEditAdminModal(userId) {
   var { data: profile, error } = await db.from('profiles').select('*').eq('id', userId).single();
   if (error || !profile) { showToast('Error al cargar perfil', 'error'); return; }
   if (!(await loadJornadaEdit('editAdmin', userId, profile))) return;
+  var closedYearHint = await closedYearHintHtml();
 
   var roleBadge = profile.role === 'super_admin' ? '<span class="type-badge super_admin">Super Admin</span>' : '<span class="type-badge admin">Admin</span>';
 
@@ -2638,7 +2800,7 @@ async function openEditAdminModal(userId) {
     '<div class="teacher-email">' + (profile.email || '') + '</div>' +
     roleBadge +
     (profile.status === 'Inactive' ? ' <span class="status-badge inactive">Inactivo</span>' : '') +
-  '</div>';
+  '</div>' + closedYearHint;
 
   // Jornada: periods list + this year's total + add/edit form (expected_yearly_hours = rate in force today)
   html += jornadaSectionHtml('editAdmin');
@@ -3206,15 +3368,32 @@ async function clearFreezeDate() {
 // TASK 11.1: VACACIONES STATS (loadHolidayData)
 // ========================================
 
+// Year shown in Vacaciones: the three usage cards and the Resumen. null = the current year
+// (so a page left open over midnight on 31 December follows the new year).
+var leaveYear = null;
+
+function currentLeaveYear() {
+  return leaveYear || new Date().getFullYear();
+}
+
+// Year <select> of the Resumen card.
+function changeLeaveYear(value) {
+  var y = parseInt(value, 10);
+  leaveYear = (y && y !== new Date().getFullYear()) ? y : null;
+  loadHolidayData();
+  loadHolidayOverview();
+}
+
 async function loadHolidayData() {
   try {
+    var ly = currentLeaveYear();
+
     // Load all holiday requests
     var { data: allRequests } = await db.from('holiday_requests').select('*');
     allRequests = allRequests || [];
 
-    // Load all active profiles
-    var { data: profiles } = await db.from('profiles').select('*').eq('status', 'Active');
-    profiles = profiles || [];
+    // People of the leave year, with that year's allocations
+    var profiles = (await getProfilesForYear(ly)).all;
 
     // Pending count
     var pendingCount = allRequests.filter(function(r) { return r.status === 'Pending'; }).length;
@@ -3237,8 +3416,8 @@ async function loadHolidayData() {
       pendientesBadge.style.display = pendingCount > 0 ? 'inline' : 'none';
     }
 
-    // Approved requests
-    var approved = allRequests.filter(function(r) { return r.status === 'Approved'; });
+    // Approved requests of the leave year (a request counts in the year of its start_date)
+    var approved = allRequests.filter(function(r) { return r.status === 'Approved' && yearOfDate(r.start_date) === ly; });
 
     // Annual usage — teachers only (matches old app)
     var teacherProfiles = profiles.filter(function(p) { return p.role === 'teacher'; });
@@ -3307,8 +3486,8 @@ async function loadPendingRequests() {
       var name = r.profiles ? r.profiles.name : 'Desconocido';
       var email = r.profiles ? r.profiles.email : '';
       var typeInfo = HOLIDAY_TYPES[r.type] || { emoji: '📋', shortName: r.type, color: 'permiso' };
-      var startDisplay = new Date(r.start_date + 'T12:00:00').toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
-      var endDisplay = new Date(r.end_date + 'T12:00:00').toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
+      var startDisplay = new Date(r.start_date + 'T12:00:00').toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' });
+      var endDisplay = new Date(r.end_date + 'T12:00:00').toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' });
       var dateRange = startDisplay + (r.start_date !== r.end_date ? ' hasta ' + endDisplay : '');
       var requestDate = new Date(r.created_at).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
       var amount = typeInfo.isHoursBased ? (r.days + 'h') : (r.days + ' día' + (r.days == 1 ? '' : 's'));
@@ -3336,6 +3515,8 @@ async function loadPendingRequests() {
 }
 
 // Allocation-limited leave types: which profiles column holds the cap, and the label shown.
+// The limits are per year: a request counts in the year of its start_date (same rule as the DB
+// trigger enforce_leave_allocation).
 var ALLOCATION_LIMITS = {
   Annual:   { col: 'annual_days',   def: 31, label: 'Vacaciones' },
   Personal: { col: 'personal_days', def: 3,  label: 'D.R. Empleado' },
@@ -3346,17 +3527,28 @@ async function approveRequest(id) {
   // For allocation-limited types (Annual/Personal/School), block approval that would exceed the
   // person's allocation. The DB trigger enforce_leave_allocation is the real boundary; this gives
   // a clear message first.
-  var { data: req } = await db.from('holiday_requests').select('user_id, type, days').eq('id', id).single();
+  var { data: req } = await db.from('holiday_requests').select('user_id, type, days, start_date').eq('id', id).single();
   var lim = req && ALLOCATION_LIMITS[req.type];
   if (lim) {
+    // The request counts in the year of its start_date: that year's allocation and used days.
+    var reqYear = yearOfDate(req.start_date);
+    var yearRow;
+    try {
+      yearRow = (await getYearSettings(reqYear))[req.user_id];
+    } catch (err) {
+      showToast('Error al cargar los ajustes de ' + reqYear, 'error');
+      return;
+    }
     var { data: prof } = await db.from('profiles').select('name, ' + lim.col).eq('id', req.user_id).single();
-    var allocated = (prof && prof[lim.col] != null) ? prof[lim.col] : lim.def;
+    var allocated = (yearRow && yearRow[lim.col] != null) ? yearRow[lim.col]
+      : ((prof && prof[lim.col] != null) ? prof[lim.col] : lim.def);
     var { data: approved } = await db.from('holiday_requests')
-      .select('days').eq('user_id', req.user_id).eq('type', req.type).eq('status', 'Approved').neq('id', id);
+      .select('days, start_date').eq('user_id', req.user_id).eq('type', req.type).eq('status', 'Approved').neq('id', id)
+      .gte('start_date', reqYear + '-01-01').lte('start_date', reqYear + '-12-31');
     var used = (approved || []).reduce(function(s, r) { return s + (parseFloat(r.days) || 0); }, 0);
     var who = (prof && prof.name) ? prof.name : 'Este empleado';
     if (used + (parseFloat(req.days) || 0) > allocated) {
-      showToast('No se puede aprobar: ' + who + ' llegaría a ' + (used + (parseFloat(req.days) || 0)) + '/' + allocated + ' días de ' + lim.label + ' (límite ' + allocated + ').', 'error');
+      showToast('No se puede aprobar: ' + who + ' llegaría a ' + (used + (parseFloat(req.days) || 0)) + '/' + allocated + ' días de ' + lim.label + ' (límite ' + allocated + ') en ' + reqYear + '.', 'error');
       return;
     }
   }
@@ -3433,8 +3625,8 @@ function renderApprovedRequests(items) {
     var name = r.profiles ? r.profiles.name : 'Desconocido';
     var email = r.profiles ? r.profiles.email : '';
     var typeInfo = HOLIDAY_TYPES[r.type] || { emoji: '📋', shortName: r.type, color: 'permiso' };
-    var startDisplay = new Date(r.start_date + 'T12:00:00').toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
-    var endDisplay = new Date(r.end_date + 'T12:00:00').toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
+    var startDisplay = new Date(r.start_date + 'T12:00:00').toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' });
+    var endDisplay = new Date(r.end_date + 'T12:00:00').toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' });
     var dateRange = startDisplay + (r.start_date !== r.end_date ? ' hasta ' + endDisplay : '');
     var approvedBy = r.processed_by ? 'Admin' : '-';
     var approvedDate = r.processed_at ? new Date(r.processed_at).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' }) : '';
@@ -3524,13 +3716,30 @@ async function loadHolidayOverview() {
   if (!tbody) return;
 
   try {
-    // Load all profiles
-    var { data: profiles } = await db.from('profiles').select('*').eq('status', 'Active').order('name');
-    profiles = profiles || [];
+    var ly = currentLeaveYear();
+
+    // People of the leave year, with that year's allocations
+    var profiles = (await getProfilesForYear(ly)).all;
 
     // Load all holiday requests
     var { data: requests } = await db.from('holiday_requests').select('*');
     requests = requests || [];
+
+    // Year selector: the years that have requests plus the current year, newest first
+    var yearSel = document.getElementById('leaveYearSelect');
+    if (yearSel) {
+      var yearSet = {};
+      yearSet[new Date().getFullYear()] = true;
+      yearSet[ly] = true;
+      requests.forEach(function(r) { var ry = yearOfDate(r.start_date); if (ry) yearSet[ry] = true; });
+      yearSel.innerHTML = Object.keys(yearSet).map(Number).sort(function(a, b) { return b - a; }).map(function(y) {
+        return '<option value="' + y + '"' + (y === ly ? ' selected' : '') + '>' + y + '</option>';
+      }).join('');
+      yearSel.value = String(ly);
+    }
+
+    // Only the requests of the leave year count (a request counts in the year of its start_date)
+    requests = requests.filter(function(r) { return yearOfDate(r.start_date) === ly; });
 
     cachedOverviewData = profiles.map(function(p) {
       var userRequests = requests.filter(function(r) { return r.user_id === p.id; });
@@ -3910,18 +4119,29 @@ async function assignDREmpresa() {
 
   // Allocation check (D.R. Empresa = type 'School'). The DB trigger enforce_school_days is the
   // real boundary; this pre-check just gives Rocío a clear message before the write is attempted.
+  // The day counts in the year of the chosen date: that year's allocation and used days.
+  var drYear = yearOfDate(date);
+  var yearRow;
+  try {
+    yearRow = (await getYearSettings(drYear))[userId];
+  } catch (err) {
+    showToast('Error al cargar los ajustes de ' + drYear, 'error');
+    return;
+  }
   var { data: prof } = await db.from('profiles').select('name, school_days').eq('id', userId).single();
-  var allocated = (prof && prof.school_days != null) ? prof.school_days : DEFAULTS.SCHOOL_DAYS;
+  var allocated = (yearRow && yearRow.school_days != null) ? yearRow.school_days
+    : ((prof && prof.school_days != null) ? prof.school_days : DEFAULTS.SCHOOL_DAYS);
   var { data: existing } = await db.from('holiday_requests')
-    .select('days').eq('user_id', userId).eq('type', 'School').eq('status', 'Approved');
+    .select('days, start_date').eq('user_id', userId).eq('type', 'School').eq('status', 'Approved')
+    .gte('start_date', drYear + '-01-01').lte('start_date', drYear + '-12-31');
   var used = (existing || []).reduce(function(s, r) { return s + (parseFloat(r.days) || 0); }, 0);
   var who = (prof && prof.name) ? prof.name : 'Este empleado';
   if (used >= allocated) {
-    showToast(who + ' ya tiene ' + used + '/' + allocated + ' días de D.R. Empresa. No quedan días disponibles.', 'error');
+    showToast(who + ' ya tiene ' + used + '/' + allocated + ' días de D.R. Empresa. No quedan días disponibles en ' + drYear + '.', 'error');
     return;
   }
   if (used + 1 > allocated) {
-    showToast(who + ' solo tiene ' + Math.max(0, allocated - used) + ' día(s) de D.R. Empresa disponibles (usa ' + used + '/' + allocated + ').', 'error');
+    showToast(who + ' solo tiene ' + Math.max(0, allocated - used) + ' día(s) de D.R. Empresa disponibles (usa ' + used + '/' + allocated + ') en ' + drYear + '.', 'error');
     return;
   }
 
@@ -3939,13 +4159,13 @@ async function assignDREmpresa() {
   if (error) {
     // The DB trigger raises with the LIMITE_PERMISO marker if the allocation is exceeded.
     if ((error.message || '').indexOf('LIMITE_PERMISO') !== -1 || (error.message || '').indexOf('LIMITE_DR_EMPRESA') !== -1) {
-      showToast(who + ' ya ha alcanzado su límite de ' + allocated + ' días de D.R. Empresa. No se pueden asignar más.', 'error');
+      showToast(who + ' ya ha alcanzado su límite de ' + allocated + ' días de D.R. Empresa. No se pueden asignar más en ' + drYear + '.', 'error');
     } else {
       showToast('Error: ' + error.message, 'error');
     }
     return;
   }
-  showToast('D.R. Empresa asignado (' + (used + 1) + '/' + allocated + ')', 'success');
+  showToast('D.R. Empresa asignado (' + (used + 1) + '/' + allocated + ') en ' + drYear, 'success');
   cachedHolidays = null;
   await loadDREmpresaList();
 }
@@ -4220,8 +4440,26 @@ async function exportCSV() {
     return;
   }
 
-  var teachers = cachedTeachers || [];
-  var admins = cachedAdmins || [];
+  // Same dates and year as the period selected on screen (see viewYearInfo)
+  var vi = viewYearInfo();
+  var year = vi.year;
+  var yearStart = vi.yearStart;
+  var yearEnd = vi.yearEnd;
+  var periodRange = vi.periodRange;
+  var cutoffDate = vi.cutoffDate;
+
+  // People of the export's own year (the same lists the tables of that period use). Not
+  // cachedTeachers / cachedAdmins: while the tables of a newly selected period are still loading,
+  // those hold the people and settings of the period shown before.
+  var teachers, admins;
+  try {
+    var roster = await getProfilesForYear(year);
+    teachers = roster.teachers;
+    admins = roster.admins;
+  } catch (err) {
+    showToast('Error al cargar los datos', 'error');
+    return;
+  }
   var allProfiles = teachers.concat(admins).sort(function(a, b) {
     if (a.role !== b.role) return a.role === 'teacher' ? -1 : 1;
     return a.name.localeCompare(b.name);
@@ -4229,14 +4467,17 @@ async function exportCSV() {
 
   if (!allProfiles.length) { showToast('No hay datos para exportar', 'error'); return; }
 
-  var schoolHolidayDates = buildSchoolHolidayDateSet(cachedSchoolHolidays || []);
-  var year = new Date().getFullYear();
-  var yearStart = year + '-01-01';
-  var today = formatDate(new Date());
-  var periodRange = viewMode === 'monthly' ? getMonthRange() : getWeekRange();
-  var cutoffDate = periodRange.end < today ? periodRange.end : today;
-  var precomputed = precomputeWorkingDaysForYear(schoolHolidayDates, cutoffDate);
-  var punches = cachedPunches || [];
+  var schoolHolidayDates = buildSchoolHolidayDateSet(cachedSchoolHolidays || [], year);
+  // Period-level sums can cross a year boundary (week 28 dic - 3 ene): every festivo counts there
+  var allHolidayDates = buildSchoolHolidayDateSet(cachedSchoolHolidays || [], 'all');
+  var precomputed = precomputeWorkingDaysForYear(schoolHolidayDates, cutoffDate, year);
+  var punches;
+  try {
+    punches = inOutPunches(await getYearPunches(vi.punchFrom, vi.punchTo));
+  } catch (err) {
+    showToast('Error al cargar los fichajes', 'error');
+    return;
+  }
   var monthNames = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
   var monthRange = getMonthRange();
   var periodLabel = monthNames[monthRange.month] + ' ' + monthRange.year;
@@ -4308,16 +4549,20 @@ async function exportCSV() {
     var periodHours = calculateHoursFromPunches(userPunches, periodRange.start, periodRange.end);
     var yearlyHours = calculateHoursFromPunches(userPunches, yearStart, cutoffDate);
     var userPaid = paidHours.filter(function(ph) { return ph.user_id === p.id; });
-    var paidTotal = userPaid.reduce(function(s, ph) { return s + (parseFloat(ph.hours) || 0); }, 0);
+    // Paid hours of the export's year only
+    var paidTotal = userPaid.reduce(function(s, ph) {
+      var phDate = ph.date || '';
+      return (phDate >= yearStart && phDate <= yearEnd) ? s + (parseFloat(ph.hours) || 0) : s;
+    }, 0);
 
     var teacherHolidayDates = buildTeacherHolidayDates(approvedHolidays, p.id);
     var allocatedDays = Math.max(0, annualDays - 3) + personalDays + schoolDays;
     var progress = getTeacherProgress(precomputed, teacherHolidayDates, allocatedDays, p.contract_start, p.contract_end);
     // Targets per jornada segment (rate × share of working days), within the employment window
-    var jt = computeJornadaTargets({ profile: p, segments: segMap[p.id] || [], fallback: defaults.EXPECTED_YEARLY_HOURS,
+    var jt = computeJornadaTargets({ profile: p, segments: jornadaSegmentsForYear(segMap[p.id] || [], year), fallback: defaults.EXPECTED_YEARLY_HOURS,
       allWorkingDays: precomputed.allWorkingDays, passedWorkingDays: precomputed.passedWorkingDays, holidayDates: teacherHolidayDates,
       contractStart: p.contract_start, contractEnd: p.contract_end, windowFraction: progress.windowFraction,
-      totalWorkingDays: progress.totalWorkingDays, progressRatio: progress.progressRatio, todayStr: today });
+      totalWorkingDays: progress.totalWorkingDays, progressRatio: progress.progressRatio, todayStr: vi.asOf });
     expectedYearly = jt.expectedYearly;
     progressTarget = jt.progressTarget;
 
@@ -4347,7 +4592,7 @@ async function exportCSV() {
     userMedical.forEach(function(h) {
       var oS = h.start_date > periodRange.start ? h.start_date : periodRange.start;
       var oE = h.end_date < periodRange.end ? h.end_date : periodRange.end;
-      if (oS <= oE) periodMedicalHours += jt.creditForRange(oS, oE, schoolHolidayDates);
+      if (oS <= oE) periodMedicalHours += jt.creditForRange(oS, oE, allHolidayDates);
     });
     var periodMedApptHours = 0, periodPermisoHours = 0;
     approvedHolidays.filter(function(h) { return h.user_id === p.id && (h.type === 'MedAppt' || h.type === 'Permiso'); }).forEach(function(h) {
@@ -4376,7 +4621,8 @@ async function exportCSV() {
       if (match) prepTotal += parseFloat(match[1]);
     });
 
-    var userHols = allHolidays.filter(function(h) { return h.user_id === p.id && h.status === 'Approved'; });
+    // Leave columns: approved requests of the export's year (a request counts in the year of its start_date)
+    var userHols = allHolidays.filter(function(h) { return h.user_id === p.id && h.status === 'Approved' && yearOfDate(h.start_date) === year; });
     var au = 0, pu2 = 0, su = 0, md = 0, ma = 0, pe = 0;
     userHols.forEach(function(h) {
       var d = parseFloat(h.days) || 0;
