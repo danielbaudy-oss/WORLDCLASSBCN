@@ -53,8 +53,120 @@ async function initAdmin() {
     if (atlasNav) atlasNav.style.display = '';
   }
 
+  // Year closing: runs the pending closing, if any, before the first data load
+  await ensureYearsClosed();
+
   // Load initial data
   await loadData();
+}
+
+// ========================================
+// AUTOMATIC YEAR CLOSING
+// ========================================
+// The database closes a year by itself when it ends (table year_closings, function
+// close_due_years()): every profile's settings of that year are saved in profile_year_settings and
+// the people whose contract started during that year get the full-year allocation in profiles.
+// It runs every hour inside the database, with nobody logged in. Opening the admin panel runs the
+// same check (RPC ensure_years_closed, admins only), so a closing that failed is retried here and
+// its error is shown on the page.
+
+// Text from the database (names, error messages) goes into innerHTML only through this.
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function showYearCloseAlert(text, detail) {
+  var el = document.getElementById('yearCloseAlert');
+  if (!el) return;
+  el.innerHTML = '<div class="warning-box-title">⚠️ Cierre de año</div>' +
+    '<div class="warning-box-text">' + escHtml(text) +
+    (detail ? '<br><span style="font-size:12px">Detalle: ' + escHtml(detail) + '</span>' : '') + '</div>';
+  el.style.display = '';
+}
+
+async function ensureYearsClosed() {
+  try {
+    var res = await db.rpc('ensure_years_closed');
+    if (res.error) throw res.error;
+    var st = res.data || {};
+    if (st.initialised === false) {
+      showYearCloseAlert('El cierre automático de año no está inicializado, así que ningún año se cerrará solo. Avisa a Daniel.');
+    }
+    if (st.closed_now && st.closed_now.length) {
+      showToast('Año ' + st.closed_now.join(', ') + ' cerrado: sus ajustes quedaron guardados', 'success');
+    }
+  } catch (err) {
+    console.error('Error en el cierre de año', err);
+    showYearCloseAlert('El cierre automático de año no se ha podido comprobar o completar. No se ha perdido ningún dato: ' +
+      'se reintenta cada hora y cada vez que se abre este panel. Si este aviso sigue apareciendo, avisa a Daniel.',
+      (err && err.message) || String(err));
+  }
+}
+
+// Labels for the "Cierre de año" card (Archivo Anual).
+var YEAR_CLOSE_FIELDS = [
+  ['annual_days', 'Vacaciones', ''], ['personal_days', 'D.R. Empleado', ''], ['school_days', 'D.R. Empresa', ''],
+  ['med_appt_hours', 'Visita médica', 'h'], ['unpaid_days', 'Permiso no retribuido', ''],
+  ['prep_time_yearly', 'Horas no lectivas', 'h']
+];
+var YEAR_CLOSE_SOURCES = {
+  cron: 'automático', admin: 'al abrir el panel de administración',
+  profile_update: 'al modificar un perfil', manual: 'manual'
+};
+var YEAR_CLOSE_REASONS = {
+  inactive: 'inactivo', contract_end: 'con fecha de baja',
+  changed: 'ajustes modificados antes del cierre', created_after: 'perfil creado después de fin de año'
+};
+
+// Archivo Anual > "Cierre de año": every closed year, when and how it was closed, how many
+// profiles were saved, whose allocation went back to a full year (before -> after) and who was
+// left as is for a manual look.
+async function loadYearClosings() {
+  var el = document.getElementById('yearClosingsList');
+  if (!el) return;
+  var res = await db.from('year_closings').select('*').order('year', { ascending: false });
+  if (res.error) {
+    console.error('Error loading year closings', res.error);
+    el.innerHTML = '<div class="form-hint" style="color:#b91c1c">No se pudo cargar el historial de cierres.</div>';
+    return;
+  }
+  var rows = res.data || [];
+  var lastYear = new Date().getFullYear() - 1;
+  var fmtDate = function(ts) {
+    return new Date(ts).toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' });
+  };
+  var html = '';
+  if (!rows.some(function(c) { return c.year >= lastYear; })) {
+    html += '<div class="warning-box" style="margin-bottom:12px"><div class="warning-box-text">El año ' + lastYear +
+      ' está pendiente de cierre. Se cierra solo; si este aviso sigue apareciendo, avisa a Daniel.</div></div>';
+  }
+  rows.forEach(function(c) {
+    var d = c.details || {};
+    var reset = d.reset || [];
+    var review = d.review || [];
+    html += '<div style="padding:12px 0;border-bottom:1px solid #e0e7ff">' +
+      '<div style="font-weight:700;color:var(--primary)">Año ' + escHtml(c.year) + ' · cerrado el ' + escHtml(fmtDate(c.closed_at)) +
+        ' (' + escHtml(YEAR_CLOSE_SOURCES[c.source] || c.source) + ')</div>' +
+      '<div class="form-hint">' + escHtml(c.profiles_saved) + ' perfiles guardados · ' +
+        (c.reset_at ? escHtml(c.profiles_reset) + ' con asignación devuelta a año completo'
+                    : 'asignaciones de año completo pendientes') + '</div>';
+    reset.forEach(function(p) {
+      var before = p.before || {}, after = p.after || {};
+      var parts = [];
+      YEAR_CLOSE_FIELDS.forEach(function(f) {
+        if (Number(before[f[0]]) === Number(after[f[0]])) return;
+        parts.push(f[1] + ' ' + escHtml(before[f[0]]) + f[2] + ' → ' + escHtml(after[f[0]]) + f[2]);
+      });
+      html += '<div style="font-size:13px;margin-top:6px"><strong>' + escHtml(p.name) + '</strong>: ' + parts.join(' · ') + '</div>';
+    });
+    if (review.length) {
+      html += '<div style="font-size:13px;margin-top:6px;color:#92400e">Sin cambios, revisar a mano si hace falta: ' +
+        review.map(function(p) { return escHtml(p.name) + ' (' + escHtml(YEAR_CLOSE_REASONS[p.reason] || p.reason) + ')'; }).join(', ') + '</div>';
+    }
+    html += '</div>';
+  });
+  if (!rows.length) html += '<div class="form-hint">Todavía no hay ningún año cerrado.</div>';
+  el.innerHTML = html;
 }
 
 async function loadData(forceRefresh) {
@@ -1452,6 +1564,9 @@ function inOutPunches(punches) {
 // An empty object means the year has no saved rows (the live year): profiles is used as it is.
 // Memoised per year (same pattern as getJornadaSegments); throws on error so each caller's catch
 // shows its error state instead of silently computing a closed year with the live values.
+// Only a year WITH rows is kept in memory: a year without rows is asked again, because the
+// database closes a year by itself when it ends and a panel left open over New Year must then
+// read the closed year from its saved rows.
 async function getYearSettings(year) {
   if (cachedYearSettings[year]) return cachedYearSettings[year];
   if (!yearSettingsPromises[year]) {
@@ -1464,7 +1579,7 @@ async function getYearSettings(year) {
         }
         var map = {};
         (res.data || []).forEach(function(r) { map[r.profile_id] = r; });
-        cachedYearSettings[year] = map;
+        if ((res.data || []).length) cachedYearSettings[year] = map;
         return map;
       }, function(err) {
         delete yearSettingsPromises[year];
@@ -4368,6 +4483,7 @@ async function confirmDeleteSchoolHoliday(id) {
 // ========================================
 
 async function loadArchivoAnual() {
+  loadYearClosings();
   var select = document.getElementById('archiveYearSelect');
   if (!select) return;
 

@@ -10,7 +10,7 @@
   <link rel="apple-touch-icon" href="https://i.ibb.co/93tykMkW/logo-1.png">
   <link rel="icon" type="image/png" href="https://i.ibb.co/93tykMkW/logo-1.png">
   <title>WorldClass BCN - Admin</title>
-  <link rel="stylesheet" href="css/admin.css?v=20261231a">
+  <link rel="stylesheet" href="css/admin.css?v=20261231b">
 </head>
 <body>
   <!-- Mobile Menu Button -->
@@ -52,6 +52,8 @@
 
   <!-- Main Content -->
   <div class="main-content">
+    <!-- Automatic year closing: shown only when the closing failed or is not set up (js/admin.js ensureYearsClosed) -->
+    <div id="yearCloseAlert" class="warning-box" style="display:none;margin-bottom:16px"></div>
 
     <!-- ============================================ -->
     <!-- SECTION 1: Horas de Empleados (default active) -->
@@ -604,6 +606,20 @@
       <div class="archive-container">
         <div class="card">
           <div class="card-header">
+            <h3 class="card-title">📅 Cierre de año</h3>
+          </div>
+          <div style="padding:20px">
+            <div class="info-box">
+              <div class="info-box-text">
+                <strong>El año se cierra solo.</strong><br>
+                Al empezar un año nuevo, el sistema guarda los ajustes de cada persona del año que termina (días de permiso, horas, fechas de contrato) y devuelve la asignación de un año completo a quien empezó contrato durante ese año. Lo único que hay que hacer a mano cada año es añadir los festivos del año nuevo en Vacaciones y Permisos → Festivos/Puentes.
+              </div>
+            </div>
+            <div id="yearClosingsList" style="margin-top:16px"><div class="form-hint">Cargando...</div></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header">
             <h3 class="card-title">🗄️ Archivar Datos</h3>
           </div>
           <div style="padding:20px">
@@ -738,7 +754,7 @@
   <!-- Scripts -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script>
-    var APP_VERSION = '20261231a';
+    var APP_VERSION = '20261231b';
     var V = (location.hostname === 'localhost' || location.hostname === '127.0.0.1') ? '?v=' + Date.now() : '?v=' + APP_VERSION;
     document.write('<script src="js/supabase-config.js'+V+'"><\/script><script src="js/auth.js'+V+'"><\/script><script src="js/admin.js'+V+'"><\/script><script src="js/chat-widget.js'+V+'"><\/script>');
   </script>
