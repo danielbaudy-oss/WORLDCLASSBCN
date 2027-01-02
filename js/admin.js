@@ -2802,11 +2802,11 @@ async function loadCarryoverEdit(ctx, userId) {
   return true;
 }
 
-// The "Días traspasados de <year - 1>" field of the 🏖️ Asignación de Permisos grid.
+// The "Días traspasados (año anterior)" field of the 🏖️ Asignación de Permisos grid.
 function carryoverFieldHtml(ctx) {
   var ce = carryoverEdit;
   return '<div class="setting-item">' +
-    '<div class="setting-label">Días traspasados de ' + (ce.year - 1) + '</div>' +
+    '<div class="setting-label">Días traspasados (año anterior)</div>' +
     '<input type="number" min="0" max="365" step="1" class="setting-input" id="' + CARRYOVER_IDS[ctx].input + '" value="' + ce.days + '">' +
   '</div>';
 }
@@ -2814,7 +2814,7 @@ function carryoverFieldHtml(ctx) {
 // The hint under the grid: what the field means and the Vacaciones already approved this year.
 function carryoverHintHtml(ctx) {
   var ce = carryoverEdit;
-  return '<div class="form-hint" id="' + CARRYOVER_IDS[ctx].hint + '" style="margin-top:8px">Días traspasados: vacaciones de ' + (ce.year - 1) +
+  return '<div class="form-hint" id="' + CARRYOVER_IDS[ctx].hint + '" style="margin-top:8px">Días traspasados: vacaciones del año anterior' +
     ' que se pueden usar en ' + ce.year + ', además de «Vacaciones (días)». Se gastan primero. Vacaciones aprobadas en ' + ce.year + ': ' +
     ce.usedAnnual + ' días.</div>';
 }
@@ -3785,7 +3785,7 @@ async function approveRequest(id) {
     if (used + (parseFloat(req.days) || 0) > limit) {
       if (carry > 0) {
         showToast('No se puede aprobar: ' + who + ' llegaría a ' + (used + (parseFloat(req.days) || 0)) + '/' + limit + ' días de ' + lim.label +
-          ' (límite ' + limit + ': ' + allocated + ' + ' + carry + ' traspasados de ' + (reqYear - 1) + ') en ' + reqYear + '.', 'error');
+          ' (límite ' + limit + ': ' + allocated + ' + ' + carry + ' traspasados del año anterior) en ' + reqYear + '.', 'error');
       } else {
         showToast('No se puede aprobar: ' + who + ' llegaría a ' + (used + (parseFloat(req.days) || 0)) + '/' + allocated + ' días de ' + lim.label + ' (límite ' + allocated + ') en ' + reqYear + '.', 'error');
       }
