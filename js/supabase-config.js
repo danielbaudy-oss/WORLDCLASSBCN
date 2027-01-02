@@ -329,3 +329,16 @@ function jornadaSegmentsForYear(segments, year) {
 function yearOfDate(ds) {
   return parseInt(String(ds).substring(0, 4), 10);
 }
+// Vacaciones with días traspasados (table leave_carryover): the days an admin carried over into a
+// year add to that year's Vacaciones allocation and are used first. annual = the year's Vacaciones
+// allocation, carry = días traspasados into that year, used = approved Vacaciones days of that year
+// (a request counts in the year of its start_date). The split follows from the totals, so deleting,
+// rejecting or moving a request, or changing the carry-over, re-splits by itself.
+function annualCarryoverSplit(annual, carry, used) {
+  annual = annual || 0;
+  carry = Math.max(0, carry || 0);
+  used = used || 0;
+  var carryUsed = Math.min(Math.max(0, used), carry);
+  return { annual: annual, carry: carry, total: annual + carry, carryUsed: carryUsed,
+    carryLeft: carry - carryUsed, normalUsed: used - carryUsed, normalLeft: annual - (used - carryUsed) };
+}

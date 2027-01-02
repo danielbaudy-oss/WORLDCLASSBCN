@@ -82,6 +82,39 @@ function profileForYear(year) {
   return applyYearSettings(currentProfile, row);
 }
 
+// Días traspasados (table leave_carryover): Vacaciones days of the previous year an admin carried
+// over INTO a year for this user; they add to that year's Vacaciones and are used first.
+var carryoverRows = null;     // this user's rows: { year: days }
+var carryoverFor = null;      // profile id those rows belong to
+var carryoverPromise = null;  // in-flight load
+
+// Loads the user's own rows once per profile (RLS: own rows only), same pattern as
+// ensureYearSettings. A failed query is logged and counts as 0 for this call.
+async function ensureCarryover() {
+  if (!currentProfile) return;
+  var pid = currentProfile.id;
+  if (carryoverRows && carryoverFor === pid) return;
+  if (!carryoverPromise) {
+    carryoverPromise = db.from('leave_carryover').select('year, days').eq('profile_id', pid).then(function(res) {
+      carryoverPromise = null;
+      if (res.error) { console.error('Error loading leave carryover:', res.error); return; }
+      var map = {};
+      (res.data || []).forEach(function(r) { map[r.year] = r.days || 0; });
+      carryoverRows = map;
+      carryoverFor = pid;
+    }, function(err) {
+      carryoverPromise = null;
+      console.error('Error loading leave carryover:', err);
+    });
+  }
+  return carryoverPromise;
+}
+
+// Días traspasados into that year (0 when none or not loaded).
+function carryoverForYear(year) {
+  return (carryoverRows && currentProfile && carryoverFor === currentProfile.id) ? (carryoverRows[year] || 0) : 0;
+}
+
 // ========================================
 // DATE HELPERS
 // ========================================
@@ -788,6 +821,7 @@ function getWeekStart(dateStr) {
 
 async function loadHolidaySummary() {
   await ensureYearSettings();
+  await ensureCarryover();
   const { data: holidays, error } = await db
     .from('holiday_requests')
     .select('*')
@@ -826,7 +860,10 @@ async function loadHolidaySummary() {
     else if (h.type === 'PermisoNoRet') h.status === 'Approved' ? summary.unpaidUsed += days : summary.unpaidPending += days;
   });
 
-  const annualTotal = summaryProfile.annual_days || DEFAULTS.ANNUAL_DAYS;
+  // Vacaciones of the year + días traspasados into it (used first, from the approved days)
+  var carry = carryoverForYear(summaryYear);
+  var split = annualCarryoverSplit(summaryProfile.annual_days || DEFAULTS.ANNUAL_DAYS, carry, summary.annualUsed);
+  const annualTotal = split.total;
   const personalTotal = summaryProfile.personal_days || DEFAULTS.PERSONAL_DAYS;
   const schoolTotal = summaryProfile.school_days || DEFAULTS.SCHOOL_DAYS;
   const medApptTotal = summaryProfile.med_appt_hours || DEFAULTS.MEDICAL_APPT_HOURS;
@@ -838,6 +875,17 @@ async function loadHolidaySummary() {
   // Summary stats
   document.getElementById('annualUsed').textContent = summary.annualUsed;
   document.getElementById('annualTotal').textContent = '/' + annualTotal;
+  var carryNote = document.getElementById('annualCarryNote');
+  if (carryNote) {
+    if (split.carry > 0) {
+      carryNote.textContent = '🔁 Vacaciones ' + summaryYear + ': te quedan ' + split.carryLeft + ' de ' + split.carry + ' días traspasados de ' +
+        (summaryYear - 1) + ' y ' + split.normalLeft + ' de ' + split.annual + ' días del año. Se gastan primero los traspasados.';
+      carryNote.style.display = '';
+    } else {
+      carryNote.textContent = '';
+      carryNote.style.display = 'none';
+    }
+  }
   document.getElementById('personalUsed').textContent = summary.personalUsed;
   document.getElementById('personalTotal').textContent = '/' + personalTotal;
   document.getElementById('schoolUsed').textContent = summary.schoolUsed;

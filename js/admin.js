@@ -1589,6 +1589,20 @@ async function getYearSettings(year) {
   return yearSettingsPromises[year];
 }
 
+// Días traspasados carried over INTO a year, for everyone: { profile_id: days } (table
+// leave_carryover; no row = 0). Throws on error, same contract as getYearSettings. Not cached: the
+// table is tiny and an edit in the settings modal must show at once.
+async function getCarryoverForYear(year) {
+  var res = await db.from('leave_carryover').select('profile_id, days').eq('year', year);
+  if (res.error) {
+    console.error('Error loading leave carryover', res.error);
+    throw res.error;
+  }
+  var map = {};
+  (res.data || []).forEach(function(r) { map[r.profile_id] = r.days || 0; });
+  return map;
+}
+
 // The people listed for a year, each with that year's settings (applyYearSettings), by name.
 //   year with saved rows: the people who have a row for that year, with the row's role and status
 //                         (someone hired later is not part of that year)
@@ -2755,10 +2769,90 @@ async function closedYearHintHtml() {
   }
 }
 
+// Días traspasados in the edit modals (ctx 'editTeacher' / 'editAdmin'): the Vacaciones days of the
+// previous year an admin lets the person use in the CURRENT year (table leave_carryover, one row
+// per person and year; no row = 0). Used before the year's own days (annualCarryoverSplit).
+// carryoverEdit = { ctx, userId, year, days, hasRow, usedAnnual } of the open modal.
+var carryoverEdit = null;
+var CARRYOVER_IDS = {
+  editTeacher: { input: 'editCarryoverDays', hint: 'editCarryoverHint' },
+  editAdmin: { input: 'editAdminCarryoverDays', hint: 'editAdminCarryoverHint' }
+};
+
+// Loads the person's row of the current year and the approved Vacaciones days of that year (for
+// the hint). On error: toast and false, the modal does not open (same as loadJornadaEdit).
+async function loadCarryoverEdit(ctx, userId) {
+  carryoverEdit = null;
+  var year = new Date().getFullYear();
+  var cr, hr;
+  try {
+    cr = await db.from('leave_carryover').select('days').eq('profile_id', userId).eq('year', year).maybeSingle();
+    if (cr.error) throw cr.error;
+    hr = await db.from('holiday_requests').select('days').eq('user_id', userId).eq('type', 'Annual').eq('status', 'Approved')
+      .gte('start_date', year + '-01-01').lte('start_date', year + '-12-31');
+    if (hr.error) throw hr.error;
+  } catch (err) {
+    console.error('Error loading leave carryover', err);
+    showToast('Error al cargar los días traspasados', 'error');
+    return false;
+  }
+  var used = 0;
+  (hr.data || []).forEach(function(r) { used += parseFloat(r.days) || 0; });
+  carryoverEdit = { ctx: ctx, userId: userId, year: year, days: cr.data ? (cr.data.days || 0) : 0, hasRow: !!cr.data, usedAnnual: used };
+  return true;
+}
+
+// The "Días traspasados de <year - 1>" field of the 🏖️ Asignación de Permisos grid.
+function carryoverFieldHtml(ctx) {
+  var ce = carryoverEdit;
+  return '<div class="setting-item">' +
+    '<div class="setting-label">Días traspasados de ' + (ce.year - 1) + '</div>' +
+    '<input type="number" min="0" max="365" step="1" class="setting-input" id="' + CARRYOVER_IDS[ctx].input + '" value="' + ce.days + '">' +
+  '</div>';
+}
+
+// The hint under the grid: what the field means and the Vacaciones already approved this year.
+function carryoverHintHtml(ctx) {
+  var ce = carryoverEdit;
+  return '<div class="form-hint" id="' + CARRYOVER_IDS[ctx].hint + '" style="margin-top:8px">Días traspasados: vacaciones de ' + (ce.year - 1) +
+    ' que se pueden usar en ' + ce.year + ', además de «Vacaciones (días)». Se gastan primero. Vacaciones aprobadas en ' + ce.year + ': ' +
+    ce.usedAnnual + ' días.</div>';
+}
+
+// Saves the field when it changed. Runs before the jornada save and the profile update; on any
+// problem it shows a toast and returns { ok: false }, and nothing else is saved.
+// Empty = 0. Unchanged (or no row and 0): no write. A value set back to 0 keeps the row with 0.
+async function saveCarryoverIfChanged(ctx, userId) {
+  var ce = carryoverEdit;
+  var el = CARRYOVER_IDS[ctx] ? document.getElementById(CARRYOVER_IDS[ctx].input) : null;
+  if (!ce || ce.ctx !== ctx || ce.userId !== userId || !el) {
+    showToast('Error al cargar los días traspasados', 'error');
+    return { ok: false };
+  }
+  var raw = String(el.value == null ? '' : el.value).trim();
+  // a number input holding text it cannot parse reports value '' (validity.badInput): not "empty"
+  if (raw === '' && !(el.validity && el.validity.badInput)) raw = '0';
+  var days = /^\d+$/.test(raw) ? parseInt(raw, 10) : NaN;
+  if (isNaN(days) || days > 365) {
+    showToast('Días traspasados: escribe un número entero entre 0 y 365', 'error');
+    return { ok: false };
+  }
+  if (days === ce.days) return { ok: true };
+  var res = await db.from('leave_carryover').upsert({ profile_id: userId, year: ce.year, days: days }, { onConflict: 'profile_id,year' });
+  if (res.error) {
+    showToast('Error al guardar los días traspasados: ' + res.error.message, 'error');
+    return { ok: false };
+  }
+  ce.days = days;
+  ce.hasRow = true;
+  return { ok: true };
+}
+
 async function openEditTeacherModal(userId) {
   var { data: profile, error } = await db.from('profiles').select('*').eq('id', userId).single();
   if (error || !profile) { showToast('Error al cargar perfil', 'error'); return; }
   if (!(await loadJornadaEdit('editTeacher', userId, profile))) return;
+  if (!(await loadCarryoverEdit('editTeacher', userId))) return;
   var closedYearHint = await closedYearHintHtml();
 
   var html = '<div style="margin-bottom:20px">' +
@@ -2808,6 +2902,7 @@ async function openEditTeacherModal(userId) {
         '<div class="setting-label">Vacaciones (días)</div>' +
         '<input type="number" class="setting-input" id="editAnnualDays" value="' + (profile.annual_days != null ? profile.annual_days : DEFAULTS.ANNUAL_DAYS) + '">' +
       '</div>' +
+      carryoverFieldHtml('editTeacher') +
       '<div class="setting-item">' +
         '<div class="setting-label">D.R. Empleado (días)</div>' +
         '<input type="number" class="setting-input" id="editPersonalDays" value="' + (profile.personal_days != null ? profile.personal_days : DEFAULTS.PERSONAL_DAYS) + '">' +
@@ -2825,6 +2920,7 @@ async function openEditTeacherModal(userId) {
         '<input type="number" class="setting-input" id="editUnpaidDays" value="' + (profile.unpaid_days != null ? profile.unpaid_days : 10) + '">' +
       '</div>' +
     '</div>' +
+    carryoverHintHtml('editTeacher') +
   '</div>';
 
   // Save button
@@ -2857,6 +2953,10 @@ async function saveTeacherSettings(userId) {
     showToast('La baja no puede ser anterior al alta', 'error');
     return;
   }
+
+  // Días traspasados first (own table); a wrong value or a failed write stops the save here
+  var cs = await saveCarryoverIfChanged('editTeacher', userId);
+  if (!cs.ok) return;
 
   // Jornada periods first; expected_yearly_hours = the rate in force today, on every save
   var js = await saveJornadaIfChanged('editTeacher', userId, updates.contract_start, updates.contract_end);
@@ -2906,6 +3006,7 @@ async function openEditAdminModal(userId) {
   var { data: profile, error } = await db.from('profiles').select('*').eq('id', userId).single();
   if (error || !profile) { showToast('Error al cargar perfil', 'error'); return; }
   if (!(await loadJornadaEdit('editAdmin', userId, profile))) return;
+  if (!(await loadCarryoverEdit('editAdmin', userId))) return;
   var closedYearHint = await closedYearHintHtml();
 
   var roleBadge = profile.role === 'super_admin' ? '<span class="type-badge super_admin">Super Admin</span>' : '<span class="type-badge admin">Admin</span>';
@@ -2945,6 +3046,7 @@ async function openEditAdminModal(userId) {
         '<div class="setting-label">Vacaciones (días)</div>' +
         '<input type="number" class="setting-input" id="editAdminAnnualDays" value="' + (profile.annual_days != null ? profile.annual_days : ADMIN_DEFAULTS.ANNUAL_DAYS) + '">' +
       '</div>' +
+      carryoverFieldHtml('editAdmin') +
       '<div class="setting-item">' +
         '<div class="setting-label">D.R. Empleado (días)</div>' +
         '<input type="number" class="setting-input" id="editAdminPersonalDays" value="' + (profile.personal_days != null ? profile.personal_days : ADMIN_DEFAULTS.PERSONAL_DAYS) + '">' +
@@ -2962,6 +3064,7 @@ async function openEditAdminModal(userId) {
         '<input type="number" class="setting-input" id="editAdminUnpaidDays" value="' + (profile.unpaid_days != null ? profile.unpaid_days : 10) + '">' +
       '</div>' +
     '</div>' +
+    carryoverHintHtml('editAdmin') +
   '</div>';
 
   // Save button
@@ -2993,6 +3096,10 @@ async function saveAdminSettings(userId) {
     showToast('La baja no puede ser anterior al alta', 'error');
     return;
   }
+
+  // Días traspasados first (own table); a wrong value or a failed write stops the save here
+  var cs = await saveCarryoverIfChanged('editAdmin', userId);
+  if (!cs.ok) return;
 
   // Jornada periods first; expected_yearly_hours = the rate in force today, on every save
   var js = await saveJornadaIfChanged('editAdmin', userId, updates.contract_start, updates.contract_end);
@@ -3509,6 +3616,8 @@ async function loadHolidayData() {
 
     // People of the leave year, with that year's allocations
     var profiles = (await getProfilesForYear(ly)).all;
+    // Días traspasados into the leave year (part of the available Vacaciones)
+    var carryMap = await getCarryoverForYear(ly);
 
     // Pending count
     var pendingCount = allRequests.filter(function(r) { return r.status === 'Pending'; }).length;
@@ -3536,7 +3645,7 @@ async function loadHolidayData() {
 
     // Annual usage — teachers only (matches old app)
     var teacherProfiles = profiles.filter(function(p) { return p.role === 'teacher'; });
-    var totalAnnualDays = teacherProfiles.reduce(function(s, p) { return s + (p.annual_days || DEFAULTS.ANNUAL_DAYS); }, 0);
+    var totalAnnualDays = teacherProfiles.reduce(function(s, p) { return s + (p.annual_days || DEFAULTS.ANNUAL_DAYS) + (carryMap[p.id] || 0); }, 0);
     var usedAnnualDays = approved.filter(function(r) { return r.type === 'Annual'; }).reduce(function(s, r) { return s + (parseFloat(r.days) || 0); }, 0);
     var annualPercent = totalAnnualDays > 0 ? Math.round((usedAnnualDays / totalAnnualDays) * 100) : 0;
     document.getElementById('statAnnualUsage').textContent = annualPercent + '%';
@@ -3657,13 +3766,29 @@ async function approveRequest(id) {
     var { data: prof } = await db.from('profiles').select('name, ' + lim.col).eq('id', req.user_id).single();
     var allocated = (yearRow && yearRow[lim.col] != null) ? yearRow[lim.col]
       : ((prof && prof[lim.col] != null) ? prof[lim.col] : lim.def);
+    // Vacaciones: plus the días traspasados into that year (same rule as the DB trigger)
+    var carry = 0;
+    if (req.type === 'Annual') {
+      try {
+        carry = (await getCarryoverForYear(reqYear))[req.user_id] || 0;
+      } catch (err) {
+        showToast('Error al cargar los días traspasados de ' + reqYear, 'error');
+        return;
+      }
+    }
+    var limit = allocated + carry;
     var { data: approved } = await db.from('holiday_requests')
       .select('days, start_date').eq('user_id', req.user_id).eq('type', req.type).eq('status', 'Approved').neq('id', id)
       .gte('start_date', reqYear + '-01-01').lte('start_date', reqYear + '-12-31');
     var used = (approved || []).reduce(function(s, r) { return s + (parseFloat(r.days) || 0); }, 0);
     var who = (prof && prof.name) ? prof.name : 'Este empleado';
-    if (used + (parseFloat(req.days) || 0) > allocated) {
-      showToast('No se puede aprobar: ' + who + ' llegaría a ' + (used + (parseFloat(req.days) || 0)) + '/' + allocated + ' días de ' + lim.label + ' (límite ' + allocated + ') en ' + reqYear + '.', 'error');
+    if (used + (parseFloat(req.days) || 0) > limit) {
+      if (carry > 0) {
+        showToast('No se puede aprobar: ' + who + ' llegaría a ' + (used + (parseFloat(req.days) || 0)) + '/' + limit + ' días de ' + lim.label +
+          ' (límite ' + limit + ': ' + allocated + ' + ' + carry + ' traspasados de ' + (reqYear - 1) + ') en ' + reqYear + '.', 'error');
+      } else {
+        showToast('No se puede aprobar: ' + who + ' llegaría a ' + (used + (parseFloat(req.days) || 0)) + '/' + allocated + ' días de ' + lim.label + ' (límite ' + allocated + ') en ' + reqYear + '.', 'error');
+      }
       return;
     }
   }
@@ -3835,6 +3960,8 @@ async function loadHolidayOverview() {
 
     // People of the leave year, with that year's allocations
     var profiles = (await getProfilesForYear(ly)).all;
+    // Días traspasados into the leave year (added to Vacaciones, used first)
+    var carryMap = await getCarryoverForYear(ly);
 
     // Load all holiday requests
     var { data: requests } = await db.from('holiday_requests').select('*');
@@ -3873,10 +4000,12 @@ async function loadHolidayOverview() {
       var permisoUsed = approved.filter(function(r) { return r.type === 'Permiso'; }).reduce(function(s, r) { return s + (parseFloat(r.days) || 0); }, 0);
       var permisoPending = pending.filter(function(r) { return r.type === 'Permiso'; }).length;
       var totalPending = pending.length;
+      var split = annualCarryoverSplit(p.annual_days || DEFAULTS.ANNUAL_DAYS, carryMap[p.id] || 0, annualUsed);
 
       return {
         profile: p,
-        annualUsed: annualUsed, annualTotal: p.annual_days || DEFAULTS.ANNUAL_DAYS, annualPending: annualPending,
+        annualUsed: annualUsed, annualTotal: split.total, annualPending: annualPending,
+        annualCarry: split.carry, annualCarryLeft: split.carryLeft, annualNormal: split.annual, annualNormalLeft: split.normalLeft,
         personalUsed: personalUsed, personalTotal: p.personal_days || DEFAULTS.PERSONAL_DAYS, personalPending: personalPending,
         schoolUsed: schoolUsed, schoolTotal: p.school_days || DEFAULTS.SCHOOL_DAYS,
         medicalUsed: medicalUsed, medicalPending: medicalPending,
@@ -3913,8 +4042,9 @@ function renderHolidayOverview(items) {
       ? '<span class="status-badge pending">' + d.totalPending + '</span>'
       : '<span style="color:var(--gray-400)">0</span>';
 
-    function holidayCell(used, total, pending) {
+    function holidayCell(used, total, pending, extraHtml) {
       var html = '<div class="holiday-cell"><span class="holiday-used">' + used + '</span><span class="holiday-total"> / ' + total + '</span>';
+      if (extraHtml) html += extraHtml;
       if (pending > 0) html += '<div class="holiday-pending">⏳ ' + pending + ' pend.</div>';
       html += '</div>';
       return html;
@@ -3930,7 +4060,10 @@ function renderHolidayOverview(items) {
     return '<tr>' +
       '<td style="text-align:left"><div class="teacher-name">' + p.name + '</div><div class="teacher-email">' + (p.email || '') + '</div></td>' +
       '<td>' + typeBadge + '</td>' +
-      '<td>' + holidayCell(d.annualUsed, d.annualTotal, d.annualPending) + '</td>' +
+      '<td>' + holidayCell(d.annualUsed, d.annualTotal, d.annualPending, d.annualCarry > 0
+        ? '<div style="font-size:11px;color:var(--gray-500);margin-top:2px">🔁 quedan ' + d.annualCarryLeft + '/' + d.annualCarry +
+          ' trasp. · ' + d.annualNormalLeft + '/' + d.annualNormal + ' del año</div>'
+        : '') + '</td>' +
       '<td>' + holidayCell(d.personalUsed, d.personalTotal, d.personalPending) + '</td>' +
       '<td>' + holidayCell(d.schoolUsed, d.schoolTotal, 0) + '</td>' +
       '<td>' + holidayCellNolimit(d.medicalUsed, d.medicalPending) + '</td>' +
@@ -4614,6 +4747,14 @@ async function exportCSV() {
     showToast('Error al cargar los cambios de jornada', 'error');
     return;
   }
+  // Días traspasados into the export's year: shown in "Vac.Tot" as "31 + 5"
+  var carryMap;
+  try {
+    carryMap = await getCarryoverForYear(year);
+  } catch (err) {
+    showToast('Error al cargar los días traspasados', 'error');
+    return;
+  }
 
   // Build HTML table
   var html = '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">' +
@@ -4761,7 +4902,7 @@ async function exportCSV() {
       '<td class="' + rc + ' num ' + pctClass + '">' + pct.toFixed(1) + '%</td>' +
       '<td class="' + rc + ' num">' + (jt.hasSegments ? jt.currentRate : nominalYearly) + '</td>' +
       '<td class="' + rc + ' num">' + (prepTotal > 0 ? prepTotal : (isAdmin ? '-' : '0')) + '</td>' +
-      '<td class="' + rc + ' num">' + (au || '') + '</td><td class="' + rc + ' num">' + annualDays + '</td>' +
+      '<td class="' + rc + ' num">' + (au || '') + '</td><td class="' + rc + ' num">' + ((carryMap[p.id] || 0) > 0 ? annualDays + ' + ' + carryMap[p.id] : annualDays) + '</td>' +
       '<td class="' + rc + ' num">' + (pu2 || '') + '</td><td class="' + rc + ' num">' + personalDays + '</td>' +
       '<td class="' + rc + ' num">' + (su || '') + '</td><td class="' + rc + ' num">' + schoolDays + '</td>' +
       '<td class="' + rc + ' num">' + (md || '') + '</td>' +

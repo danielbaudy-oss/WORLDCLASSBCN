@@ -117,6 +117,21 @@ const tools = [{ function_declarations: [
   { name: "add_punch", description: "Añadir UN SOLO fichaje (una entrada O una salida) en un día. Úsalo cuando el usuario quiere registrar una sola marca: 'fíchame la salida ahora', 'ficha mi entrada de hoy', o cuando ya fichó la entrada manualmente y solo falta la salida. NO uses esto para rangos (para eso es add_punches). El tipo se detecta solo (si el día tiene un número par de marcas → Entrada; impar → Salida) salvo que se indique. Siempre confirmed=false primero.", parameters: { type: "object", properties: { date: { type: "string", description: "YYYY-MM-DD, por defecto hoy" }, time: { type: "string", description: "HH:MM, por defecto la hora actual" }, type: { type: "string", description: "IN, OUT o auto (por defecto auto)" }, confirmed: { type: "boolean" } } } },
 ]}];
 
+// Vacaciones entries of get_holidays. annual = the year's Vacaciones, carry = días traspasados into the
+// year (leave_carryover), used = approved Vacaciones days of the year. Without carry-over: exactly the
+// previous single entry. Plain JS between the markers (evaluated in Node by the proofs).
+// BEGIN vacaciones-balance
+function vacacionesBalance(annual, carry, used, year) {
+  if (!carry || carry <= 0) return { "Vacaciones": `${annual - used}/${annual} días` };
+  const carryUsed = Math.min(Math.max(0, used), carry);
+  return {
+    "Vacaciones": `${annual + carry - used}/${annual + carry} días`,
+    "Vacaciones traspasadas": `${carry - carryUsed}/${carry} días de ${year - 1} (se gastan primero)`,
+    "Vacaciones del año": `${annual - (used - carryUsed)}/${annual} días`
+  };
+}
+// END vacaciones-balance
+
 async function executeTool(name: string, args: any, ctx: any, db: any) {
   if (name === "get_holidays") {
     const uid = ctx.adminAccess ? (args.user_id || ctx.userId) : ctx.userId;
@@ -135,7 +150,11 @@ async function executeTool(name: string, args: any, ctx: any, db: any) {
       u[x.type] = (u[x.type] || 0) + (x.days || 0);
     }
     const unpaidCap = p.unpaid_days != null ? p.unpaid_days : 10;
-    return { "Año": year, Vacaciones: `${p.annual_days - u.Annual}/${p.annual_days} días`, "D.R. Empleado": `${p.personal_days - u.Personal}/${p.personal_days}`, "D.R. Empresa": `${p.school_days - u.School}/${p.school_days}`, "Visita Médica": `${p.med_appt_hours - u.MedAppt}/${p.med_appt_hours}h`, "Baja Médica": `${u.Medical} (sin límite)`, "Permiso Retribuido": `${Math.round(u.Permiso*10)/10}h usadas (cuentan como trabajadas; sin límite de horas)`, "Permiso No Retribuido": `${unpaidCap - u.PermisoNoRet}/${unpaidCap} días` };
+    // Días traspasados into this year (leave_carryover): added to Vacaciones, used first. A failed read counts as 0.
+    const { data: co, error: coErr } = await db.from("leave_carryover").select("days").eq("profile_id", uid).eq("year", year).maybeSingle();
+    if (coErr) console.error("leave_carryover read failed:", coErr.message);
+    const carry = (!coErr && co && co.days) ? co.days : 0;
+    return { "Año": year, ...vacacionesBalance(p.annual_days, carry, u.Annual, year), "D.R. Empleado": `${p.personal_days - u.Personal}/${p.personal_days}`, "D.R. Empresa": `${p.school_days - u.School}/${p.school_days}`, "Visita Médica": `${p.med_appt_hours - u.MedAppt}/${p.med_appt_hours}h`, "Baja Médica": `${u.Medical} (sin límite)`, "Permiso Retribuido": `${Math.round(u.Permiso*10)/10}h usadas (cuentan como trabajadas; sin límite de horas)`, "Permiso No Retribuido": `${unpaidCap - u.PermisoNoRet}/${unpaidCap} días` };
   }
   if (name === "get_work_hours") {
     const uid = ctx.adminAccess ? (args.user_id || ctx.userId) : ctx.userId;
